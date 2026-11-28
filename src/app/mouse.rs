@@ -6,16 +6,18 @@
 
 use std::sync::atomic::Ordering;
 
-use layout::{Span, WindowId};
+use layout::{Rect, Span, WindowId};
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetForegroundWindow};
 
 use super::App;
-use crate::tray;
-use crate::winutil::{bounds, ext_bounds, wid, Bounds};
+use crate::winutil::{bounds, ext_bounds, place, wid, Bounds};
+use crate::{safety, taskbar, tray};
 
 /// Tolerance (pixels) for "this edge did not move".
 const TOL: i32 = 6;
+/// Minimum downward titlebar drag distance (pixels) to un-tile a window into floating mode.
+const FLOAT_DRAG_DY: i32 = 80;
 
 /// Was the window moved (same size, different position)?
 pub(crate) fn was_moved(before: Bounds, after: Bounds) -> bool {
@@ -60,6 +62,13 @@ pub(crate) fn vertical_edge_shift(before: Bounds, after: Bounds) -> Option<(bool
     } else {
         None
     }
+}
+
+/// True if a dragged window was pulled deliberately downward enough to un-tile into floating mode.
+pub(crate) fn is_drag_down_to_float(before: Bounds, after: Bounds) -> bool {
+    let dy = after.1 - before.1;
+    let dx = (after.0 - before.0).abs();
+    dy >= FLOAT_DRAG_DY && dy > dx / 2
 }
 
 /// Window (other than `skip`) containing point (x, y).
@@ -113,8 +122,10 @@ impl App {
                     self.ws.cur_mut().set_focus(id);
                     self.apply(); // Arrange each in its new position.
                 }
+            } else if is_drag_down_to_float(before, after) {
+                self.float_from_drag(id, hwnd, after, pt);
             }
-            return; // Not dropped on another window: sync restores it to its original position.
+            return; // Not dropped on another window or dragged down: sync restores it to its tile.
         }
         let span = self.ws.cur().item(id).map(|it| it.span);
         if let Some(dx) = span.and_then(|s| divider_shift(s, before, after)) {
@@ -128,6 +139,41 @@ impl App {
             self.ws.cur_mut().adjust_vertical_edge(id, top_edge, dy);
             self.apply();
         }
+    }
+
+    /// Un-tile a window dragged downward into floating mode and immediately reveal the
+    /// most recently used Space behind it.
+    unsafe fn float_from_drag(&mut self, id: WindowId, hwnd: HWND, after: Bounds, pt: POINT) {
+        let work = self.effective_work_area();
+        self.ws.remove_window_focus_mru(id);
+        self.map.remove(&id);
+        self.hidden.remove(&id);
+        self.actual.remove(&id);
+        self.anim.remove(&id);
+        self.parked.remove(&id);
+        self.leaving.remove(&id);
+        taskbar::show(hwnd);
+        safety::forget(hwnd);
+        self.floating.insert(id, hwnd);
+
+        // If the window was near full-screen, shrink it to a comfortable ~72% floating size
+        // anchored near the drop point so the MRU Space behind it is immediately visible.
+        let cur_w = after.2 - after.0;
+        let cur_h = after.3 - after.1;
+        if cur_w >= work.w * 90 / 100 && cur_h >= work.h * 90 / 100 {
+            let fw = (work.w * 72 / 100).max(480);
+            let fh = (work.h * 72 / 100).max(360);
+            let x = (pt.x - fw / 2).clamp(work.x + 16, (work.x + work.w - fw - 16).max(work.x));
+            let y = after
+                .1
+                .clamp(work.y + 16, (work.y + work.h - fh - 16).max(work.y));
+            let _ = place(hwnd, Rect { x, y, w: fw, h: fh });
+        }
+
+        self.apply();
+        let _ = SetForegroundWindow(hwnd);
+        self.last_fg = Some(id);
+        self.refresh_border();
     }
 }
 
@@ -180,5 +226,13 @@ mod tests {
         assert_eq!(vertical_edge_shift(B0, (100, 50, 900, 750)), Some((false, 100)));
         assert_eq!(vertical_edge_shift(B0, (100, 50, 950, 750)), None); // Width also changed.
         assert_eq!(vertical_edge_shift(B0, (100, 52, 900, 650)), None); // Small jitter.
+    }
+
+    #[test]
+    fn downward_drag_past_threshold_triggers_float() {
+        assert!(is_drag_down_to_float(B0, (110, 150, 910, 750))); // dy=100, dx=10 -> float
+        assert!(!is_drag_down_to_float(B0, (100, 90, 900, 690))); // dy=40 < 80 -> too short
+        assert!(!is_drag_down_to_float(B0, (100, 10, 900, 610))); // dragged up -> not float
+        assert!(!is_drag_down_to_float(B0, (400, 140, 1200, 740))); // mostly sideways -> not float
     }
 }

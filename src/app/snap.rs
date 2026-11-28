@@ -19,7 +19,7 @@
 
 use std::sync::atomic::Ordering;
 
-use layout::{Rect, WindowId};
+use layout::{EmptySlot, Rect, WindowId};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 #[allow(unused_imports)]
@@ -31,7 +31,7 @@ use super::App;
 use crate::consts::{EVENT_DEBOUNCE_MS, SNAP_TICK_MS};
 use crate::hook::SNAP_OPEN;
 use crate::winutil::{bounds, ext_bounds, title, wid, Bounds};
-use crate::{config, rules, safety, snap_menu, snap_slots, tray};
+use crate::{config, pick_overlay, rules, safety, snap_menu, snap_slots, tray};
 
 /// Distance (pixels) from the menu panel still considered "inside" so it does not
 /// disappear when the cursor strays slightly outside.
@@ -40,17 +40,21 @@ const MENU_MARGIN: i32 = 24;
 /// maximum size difference before it is treated as an edge drag (resize).
 const MOVE_TOL: i32 = 6;
 
-/// Window drag currently tracked for the snap layouts menu.
+/// Window drag currently tracked for the snap layouts menu (and empty-slot drop for floating windows).
 pub(crate) struct SnapDrag {
     id: WindowId,
     hwnd: HWND,
+    is_float: bool,
+    icon: isize,
     /// Frame bounds when the drag started.
     start: Bounds,
     /// Menu layout, if currently visible.
     menu: Option<snap_menu::MenuLayout>,
     /// Zone (preset, zone) under the cursor.
     hover: Option<(usize, usize)>,
-    /// Esc pressed during the drag: drag was canceled; do not apply the preset.
+    /// Empty slot in the active Space currently hovered by a dragged floating window.
+    hover_empty: Option<EmptySlot>,
+    /// Esc pressed during the drag: drag was canceled; do not apply anything.
     cancelled: bool,
 }
 
@@ -73,10 +77,11 @@ impl App {
             return;
         }
         let id = wid(hwnd);
-        if self.ws.workspace_of(id) != Some(self.ws.active())
-            || self.hidden.contains(&id)
-            || self.parked.contains(&id)
-        {
+        let is_float = self.floating.contains_key(&id);
+        let tiled_here = self.ws.workspace_of(id) == Some(self.ws.active())
+            && !self.hidden.contains(&id)
+            && !self.parked.contains(&id);
+        if !is_float && !tiled_here {
             return;
         }
         // A new drag cancels the previous session; do not call apply(): the
@@ -85,9 +90,16 @@ impl App {
         self.snap_drag = Some(SnapDrag {
             id,
             hwnd,
+            is_float,
+            icon: if is_float {
+                pick_overlay::window_icon(hwnd)
+            } else {
+                0
+            },
             start: bounds(ext_bounds(hwnd)),
             menu: None,
             hover: None,
+            hover_empty: None,
             cancelled: false,
         });
         if self.snap_timer == 0 {
@@ -95,10 +107,17 @@ impl App {
         }
     }
 
-    /// Stop tracking the drag: hide the menu and stop the timer.
+    /// Stop tracking the drag: hide the menu / empty-slot highlight and stop the timer.
     unsafe fn snap_stop_drag(&mut self) {
+        let had_empty = self
+            .snap_drag
+            .as_ref()
+            .is_some_and(|d| d.hover_empty.is_some());
         self.snap_drag = None;
         snap_menu::hide();
+        if had_empty && self.pick.is_none() {
+            pick_overlay::hide();
+        }
         if self.snap_timer != 0 {
             let _ = KillTimer(None, self.snap_timer);
             self.snap_timer = 0;
@@ -189,7 +208,54 @@ impl App {
             .map_or(false, |d| d.menu.is_some());
         if !shown {
             if moved && in_band {
+                if self
+                    .snap_drag
+                    .as_mut()
+                    .and_then(|d| d.hover_empty.take())
+                    .is_some()
+                    && self.pick.is_none()
+                {
+                    pick_overlay::hide();
+                }
                 self.snap_show_menu(work);
+                return;
+            }
+            // Floating window dragged over an empty region in the active Space: show a
+            // translucent drop-target preview so releasing snaps it into that empty slot.
+            let (is_float, icon, prev_empty) = self
+                .snap_drag
+                .as_ref()
+                .map_or((false, 0, None), |d| (d.is_float, d.icon, d.hover_empty));
+            if is_float && moved && self.pick.is_none() {
+                let hit_slot = self
+                    .ws
+                    .cur()
+                    .empty_slots_in_active_space()
+                    .into_iter()
+                    .find(|s| {
+                        pt.x >= s.rect.x
+                            && pt.x < s.rect.x + s.rect.w
+                            && pt.y >= s.rect.y
+                            && pt.y < s.rect.y + s.rect.h
+                    });
+                if hit_slot != prev_empty {
+                    if let Some(d) = self.snap_drag.as_mut() {
+                        d.hover_empty = hit_slot;
+                    }
+                    if let Some(slot) = hit_slot {
+                        let color = self
+                            .cfg
+                            .join_border
+                            .or(self.focus_border)
+                            .map(crate::theme::resolve_border_color)
+                            .unwrap_or_else(|| {
+                                crate::theme::Palette::resolve(self.cfg.overview_colors).accent
+                            });
+                        pick_overlay::show(slot.rect, color, icon);
+                    } else {
+                        pick_overlay::hide();
+                    }
+                }
             }
             return;
         }
@@ -216,35 +282,92 @@ impl App {
         }
     }
 
-    /// Drag ended. True if it was used to apply a preset (caller need not process it
-    /// as a position swap / divider movement).
+    /// Drag ended. True if it was used to apply a preset or drop a floating window
+    /// into an empty slot (caller need not process it as a swap / divider move).
     pub(crate) unsafe fn snap_drag_end(&mut self, hwnd: HWND) -> bool {
         let Some(d) = self.snap_drag.take() else {
             return false;
         };
+        if d.hover_empty.is_some() && self.pick.is_none() {
+            pick_overlay::hide();
+        }
         self.snap_stop_drag(); // Hide the menu and stop the timer.
         if d.id != wid(hwnd) || d.cancelled {
             return false;
         }
-        let Some(menu) = d.menu else {
-            return false;
-        };
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_err() {
+        if let Some(menu) = d.menu {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return false;
+            }
+            if let Some((pi, zi)) = snap_menu::hit(&menu, pt.x, pt.y) {
+                self.snap_apply(d.id, pi, zi);
+                return true;
+            }
             return false;
         }
-        let Some((pi, zi)) = snap_menu::hit(&menu, pt.x, pt.y) else {
-            return false;
+        if let Some(slot) = d.hover_empty {
+            if self.floating.contains_key(&d.id) {
+                self.drop_float_into_empty_slot(d.id, slot);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Re-tile a floating (or sticky) window directly into an empty slot of the active Space.
+    unsafe fn drop_float_into_empty_slot(&mut self, id: WindowId, slot: EmptySlot) {
+        let Some(h) = self.floating.remove(&id) else {
+            return;
         };
-        self.snap_apply(d.id, pi, zi);
-        true
+        if self.sticky.remove(&id).is_some() {
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        let work = self.effective_work_area();
+        safety::remember(h, work);
+        self.map.insert(id, h);
+        if !self.ws.cur_mut().add_window_in_empty_slot(id, slot) {
+            self.ws.add_window(id);
+        }
+        self.apply();
+        let _ = SetForegroundWindow(h);
+        self.last_fg = Some(id);
+        self.refresh_border();
+        self.schedule_sync(EVENT_DEBOUNCE_MS);
     }
 
     /// Apply preset `pi` with `id` to zone `zi`.
+    /// If `id` is currently floating (or sticky), automatically re-tile it into the active
+    /// workspace first so it lands directly inside the chosen Snap Layout Space.
     unsafe fn snap_apply(&mut self, id: WindowId, pi: usize, zi: usize) {
         let Some(preset) = self.cfg.snap_layouts.get(pi).cloned() else {
             return;
         };
+        if let Some(h) = self.floating.remove(&id) {
+            if self.sticky.remove(&id).is_some() {
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            let work = self.effective_work_area();
+            safety::remember(h, work);
+            self.map.insert(id, h);
+            self.ws.add_window(id);
+        }
         let slots = self.ws.apply_snap(id, &preset, zi);
         if !self.cfg.snap_assist {
             self.ws.clear_slots(); // Leave the other zones empty.

@@ -43,6 +43,7 @@ pub const ALLOWED_COMMANDS: &[&str] = &[
     "tray.invoke",
     "tray.quit",
     "tray.yield",
+    "launch.hint",
 ];
 
 fn field_bool(key: &str, label: &str, default_val: bool, description: Option<&str>) -> FieldDef {

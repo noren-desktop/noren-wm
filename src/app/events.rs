@@ -41,7 +41,9 @@ impl App {
     /// Windows events: only those involving windows we manage (or new
     /// candidates) trigger rearrangement.
     pub(crate) unsafe fn on_event(&mut self, event: u32, hwnd: HWND) {
-        let known = self.map.contains_key(&wid(hwnd));
+        let id = wid(hwnd);
+        let known = self.map.contains_key(&id);
+        let is_float = self.floating.contains_key(&id);
         let relevant = match event {
             EVENT_SYSTEM_FOREGROUND => true,
             EVENT_SYSTEM_MOVESIZEEND
@@ -54,14 +56,14 @@ impl App {
             }
             _ => false,
         };
-        if event == EVENT_SYSTEM_MOVESIZESTART && known {
+        if event == EVENT_SYSTEM_MOVESIZESTART && (known || is_float) {
             // Drag started: track the cursor for the snap layouts menu (snap.rs).
             self.snap_drag_start(hwnd);
         }
-        if event == EVENT_SYSTEM_MOVESIZEEND && known {
+        if event == EVENT_SYSTEM_MOVESIZEEND && (known || is_float) {
             // Window drag / edge resize ended: apply a snap layout preset if released
-            // over a menu zone (snap.rs); otherwise swap positions or move the divider (mouse.rs).
-            if !self.snap_drag_end(hwnd) {
+            // over a menu zone (snap.rs); otherwise swap / resize / float for tiled windows (mouse.rs).
+            if !self.snap_drag_end(hwnd) && known {
                 self.on_drag_end(hwnd);
             }
         }

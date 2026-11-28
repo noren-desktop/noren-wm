@@ -13,7 +13,7 @@ mod workspace;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use layout::{Rect, WindowId, Workspaces};
 use noren_sdk::protocol::{CAP_LAYOUT_RESERVED_AREA, CAP_TRAY_ACTIONS};
@@ -50,6 +50,21 @@ use workspace::{slide_dir, Slide};
 pub(crate) struct JoinAim {
     pub(crate) src: WindowId,
     pub(crate) target: WindowId,
+}
+
+/// One-shot launch placement intent sent by `noren-launcher` over NIP right before
+/// launching an app/file/URL. Consumed by the next newly appeared top-level window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchHintMode {
+    Float,
+    EmptySlot,
+    NewSpace,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LaunchHint {
+    pub(crate) mode: LaunchHintMode,
+    pub(crate) expires_at: Instant,
 }
 
 /// Currently open overview.
@@ -119,8 +134,10 @@ pub(crate) struct App {
     pub(crate) join_aim: Option<JoinAim>,
     /// Lift-and-drop (`pick`) mode with an overlay marker on the desktop.
     pub(crate) pick: Option<PickSession>,
-    /// In-slot Stacked Card Deck selector (`Win+Grave`).
+    /// In-slot Stacked Card Deck selector (`Win+Alt+Tab`).
     pub(crate) selector: Option<selector::SelectorSession>,
+    /// One-shot launch placement hint from `noren-launcher` (`Alt+Enter` / `Shift+Enter`).
+    pub(crate) launch_hint: Option<LaunchHint>,
     /// Reserved outer screen insets from `layout.reserved-area` providers (e.g. Bar).
     pub(crate) reserved: nip::ReservedAreaTracker,
     /// Optional NIP node runtime (None in tests or if pipe startup failed).
@@ -153,6 +170,7 @@ impl App {
             join_aim: None,
             pick: None,
             selector: None,
+            launch_hint: None,
             anim_ms: DEFAULT_ANIM_MS,
             focus_border: None,
             border_applied: None,
@@ -248,6 +266,47 @@ impl App {
                 continue;
             }
             if !self.map.contains_key(&id) {
+                // Expire any stale one-shot launch hint from noren-launcher.
+                if self
+                    .launch_hint
+                    .is_some_and(|hint| Instant::now() > hint.expires_at)
+                {
+                    self.launch_hint = None;
+                }
+                if let Some(hint) = self.launch_hint.take() {
+                    match hint.mode {
+                        LaunchHintMode::Float => {
+                            let cur = ext_bounds(h);
+                            let w = (cur.right - cur.left).clamp(400, work.w);
+                            let hh = (cur.bottom - cur.top).clamp(300, work.h);
+                            let target = layout::Rect {
+                                x: work.x + (work.w - w) / 2,
+                                y: work.y + (work.h - hh) / 2,
+                                w,
+                                h: hh,
+                            };
+                            let _ = place(h, target);
+                            self.floating.insert(id, h);
+                            continue;
+                        }
+                        LaunchHintMode::EmptySlot => {
+                            safety::remember(h, work);
+                            self.map.insert(id, h);
+                            if !self.ws.add_window_in_empty_slot(id) {
+                                self.ws.add_window(id);
+                            }
+                            added = true;
+                            continue;
+                        }
+                        LaunchHintMode::NewSpace => {
+                            safety::remember(h, work);
+                            self.map.insert(id, h);
+                            self.ws.add_window(id);
+                            added = true;
+                            continue;
+                        }
+                    }
+                }
                 if let Some(rule) = rules::match_rule(&self.cfg.rules, h) {
                     match rule.action {
                         rules::RuleAction::Float {
@@ -796,6 +855,29 @@ impl App {
                 let _ = reply.ok(json!({
                     "paused": crate::tray::PAUSED.load(Ordering::Relaxed)
                 }));
+            }
+            "launch.hint" => {
+                let mode_str = data.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                let mode = match mode_str {
+                    "float" => Some(LaunchHintMode::Float),
+                    "empty_slot" => Some(LaunchHintMode::EmptySlot),
+                    "new_space" => Some(LaunchHintMode::NewSpace),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    let ttl_ms = data
+                        .get("ttl_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(6000)
+                        .clamp(500, 15_000);
+                    self.launch_hint = Some(LaunchHint {
+                        mode,
+                        expires_at: Instant::now() + Duration::from_millis(ttl_ms),
+                    });
+                    let _ = reply.ok(json!({ "accepted": true, "mode": mode_str }));
+                } else {
+                    let _ = reply.err(format!("invalid launch.hint mode '{mode_str}'"));
+                }
             }
             "config.apply" => {
                 match self.apply_config_from_nip(data) {
