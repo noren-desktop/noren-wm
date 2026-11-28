@@ -118,6 +118,9 @@ pub(crate) const HOTKEY_STICKY: i32 = 55;
 /// Win+Alt+Tab -> in-slot stacked card deck selector (steal another window into active slot).
 pub(crate) const HOTKEY_SLOT_SELECT: i32 = 56;
 
+/// Win+Alt+Shift+Tab -> in-slot stacked card deck selector for an empty region of the active Space.
+pub(crate) const HOTKEY_SLOT_FILL: i32 = 57;
+
 /// Parking x-position for windows in other workspaces: the USER32 lower bound (i16::MIN);
 /// smaller values are clamped to this. Deliberately not -32000 (the old "minimized" position).
 pub(crate) const PARK_X: i32 = i16::MIN as i32;

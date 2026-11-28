@@ -15,9 +15,9 @@ use super::{App, JoinAim};
 use crate::consts::{
     DIRS, EVENT_DEBOUNCE_MS, HOTKEY_CHEATSHEET, HOTKEY_CLOSE, HOTKEY_FLOAT, HOTKEY_INSPECT,
     HOTKEY_JOIN_DOWN, HOTKEY_JOIN_LEFT, HOTKEY_MAXIMIZE, HOTKEY_MINIMIZE, HOTKEY_OVERVIEW,
-    HOTKEY_PICK, HOTKEY_SLOT_SELECT, HOTKEY_SPLIT_LEFT, HOTKEY_SPLIT_RESET, HOTKEY_SPLIT_RIGHT,
-    HOTKEY_STICKY, HOTKEY_WS_GO, HOTKEY_WS_NEXT, HOTKEY_WS_NOOP, HOTKEY_WS_PREV, HOTKEY_WS_SEND,
-    HOTKEY_WS_SEND_NEXT, HOTKEY_WS_SEND_PREV,
+    HOTKEY_PICK, HOTKEY_SLOT_FILL, HOTKEY_SLOT_SELECT, HOTKEY_SPLIT_LEFT, HOTKEY_SPLIT_RESET,
+    HOTKEY_SPLIT_RIGHT, HOTKEY_STICKY, HOTKEY_WS_GO, HOTKEY_WS_NEXT, HOTKEY_WS_NOOP,
+    HOTKEY_WS_PREV, HOTKEY_WS_SEND, HOTKEY_WS_SEND_NEXT, HOTKEY_WS_SEND_PREV,
 };
 use crate::winutil::{manageable, wid};
 use crate::{cheatsheet, hook, tray};
@@ -79,6 +79,10 @@ impl App {
         }
         if id == HOTKEY_SLOT_SELECT {
             self.selector_open();
+            return;
+        }
+        if id == HOTKEY_SLOT_FILL {
+            self.selector_open_fill();
             return;
         }
         if self.selector.is_some() {

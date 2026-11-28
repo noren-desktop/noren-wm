@@ -14,10 +14,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::bindings::{self, ALT, CTRL, SHIFT, WIN};
 use crate::consts::{
-    DIRS, HOTKEY_OVERVIEW, HOTKEY_PICK, HOTKEY_QUIT, HOTKEY_SLOT_SELECT, HOTKEY_WS_GO,
-    HOTKEY_WS_NEXT, HOTKEY_WS_PREV, WM_ACTION, WM_JOIN_CANCEL, WM_JOIN_COMMIT, WM_PICK_ACCEPT,
-    WM_PICK_CANCEL, WM_PICK_MOVE, WM_SEL_CANCEL, WM_SEL_COMMIT, WM_SEL_STEP, WM_SNAP_CANCEL,
-    WM_WINEVENT,
+    DIRS, HOTKEY_OVERVIEW, HOTKEY_PICK, HOTKEY_QUIT, HOTKEY_SLOT_FILL, HOTKEY_SLOT_SELECT,
+    HOTKEY_WS_GO, HOTKEY_WS_NEXT, HOTKEY_WS_PREV, WM_ACTION, WM_JOIN_CANCEL, WM_JOIN_COMMIT,
+    WM_PICK_ACCEPT, WM_PICK_CANCEL, WM_PICK_MOVE, WM_SEL_CANCEL, WM_SEL_COMMIT, WM_SEL_STEP,
+    WM_SNAP_CANCEL, WM_WINEVENT,
 };
 use crate::{overview, tray};
 
@@ -222,7 +222,9 @@ pub(crate) unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: 
                     None
                 };
                 if !emergency_quit {
-                    let action = if bound == Some(HOTKEY_SLOT_SELECT)
+                    let action = if bound == Some(HOTKEY_SLOT_FILL) {
+                        Some((WM_SEL_STEP, 1, true, true))
+                    } else if bound == Some(HOTKEY_SLOT_SELECT)
                         || vk == VK_OEM_3.0
                         || vk == VK_TAB.0
                     {

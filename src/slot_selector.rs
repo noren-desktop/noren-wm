@@ -43,6 +43,7 @@ struct State {
     total: usize,
     thumb: isize,
     colors: OverviewColors,
+    fill_mode: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -58,6 +59,7 @@ static STATE: Mutex<State> = Mutex::new(State {
         background: 0,
         box_fill: 0,
     },
+    fill_mode: false,
 });
 
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
@@ -163,9 +165,9 @@ unsafe extern "system" fn wnd_proc(
             let _ = GetClientRect(hwnd, &mut rc);
             let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
 
-            let (card, index, total, colors) = {
+            let (card, index, total, colors, fill_mode) = {
                 let g = STATE.lock().unwrap();
-                (g.card.clone(), g.index, g.total, g.colors)
+                (g.card.clone(), g.index, g.total, g.colors, g.fill_mode)
             };
 
             let pal = Palette::resolve(colors);
@@ -263,8 +265,13 @@ unsafe extern "system" fn wnd_proc(
                 );
             }
 
+            let hint_text = if fill_mode {
+                "Fill empty slot   ·   Tab / Arrows cycle   ·   Enter or release Win/Alt   ·   Esc cancel"
+            } else {
+                "Tab / Arrows cycle   ·   Enter or release Win/Alt to place   ·   Esc cancel"
+            };
             canvas.draw_text(
-                "Tab / Arrows cycle   ·   Enter or release Win/Alt to place   ·   Esc cancel",
+                hint_text,
                 hint,
                 font_sub,
                 pal.text_muted,
@@ -335,6 +342,7 @@ pub unsafe fn show(
     total: usize,
     colors: OverviewColors,
     thumbnails: bool,
+    fill_mode: bool,
 ) {
     let mut st = STATE.lock().unwrap();
     if st.hwnd == 0 {
@@ -350,6 +358,7 @@ pub unsafe fn show(
     st.index = index;
     st.total = total;
     st.colors = colors;
+    st.fill_mode = fill_mode;
 
     let w = slot_rect.w.max(180);
     let h = slot_rect.h.max(150);

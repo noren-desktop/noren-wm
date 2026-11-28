@@ -1,13 +1,10 @@
-//! Controller for the in-slot Stacked Card Deck Selector (`Win+Alt+Tab`).
-//!
-//! Opens inside the focused window's slot, lets the user cycle through tiled windows
-//! from other Spaces in the active workspace (including minimized tiled windows,
-//! excluding floating windows and windows in the same Space), and steals the chosen
-//! window into the active slot while moving the displaced window to a new Full Space.
+//! Controller for the in-slot Stacked Card Deck Selector:
+//! - `Win+Alt+Tab` (`slot_select`): replace the focused slot (displaced window moves to a new Space).
+//! - `Win+Alt+Shift+Tab` (`slot_fill`): fill an empty region in the active Space without displacing.
 
 use std::sync::atomic::Ordering;
 
-use layout::{Rect, WindowId};
+use layout::{EmptySlot, Rect, WindowId};
 use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
@@ -20,12 +17,14 @@ use crate::{config, rules, safety};
 
 pub(crate) struct SelectorSession {
     pub(crate) slot_rect: Rect,
+    /// `Some(slot)` = fill empty slot mode; `None` = replace focused slot mode.
+    pub(crate) fill_slot: Option<EmptySlot>,
     pub(crate) candidates: Vec<WindowId>,
     pub(crate) index: usize,
 }
 
 impl App {
-    /// Open the in-slot Stacked Card Deck selector (or step if already open).
+    /// Open the in-slot Stacked Card Deck selector over the focused window's slot.
     pub(crate) unsafe fn selector_open(&mut self) {
         if self.selector.is_some() {
             self.selector_step(true);
@@ -47,6 +46,26 @@ impl App {
             SEL_OPEN.store(false, Ordering::Relaxed);
             return;
         };
+        self.open_selector_session(slot_rect, None);
+    }
+
+    /// Open the in-slot Stacked Card Deck selector over the largest empty slot in the
+    /// active Space (fills that empty region without displacing existing windows).
+    pub(crate) unsafe fn selector_open_fill(&mut self) {
+        if self.selector.is_some() {
+            self.selector_step(true);
+            return;
+        }
+        self.sync();
+        let slots = self.ws.cur().empty_slots_in_active_space();
+        let Some(slot) = slots.into_iter().next() else {
+            SEL_OPEN.store(false, Ordering::Relaxed);
+            return;
+        };
+        self.open_selector_session(slot.rect, Some(slot));
+    }
+
+    unsafe fn open_selector_session(&mut self, slot_rect: Rect, fill_slot: Option<EmptySlot>) {
         let candidates: Vec<WindowId> = self
             .ws
             .cur()
@@ -56,6 +75,7 @@ impl App {
             .collect();
         self.selector = Some(SelectorSession {
             slot_rect,
+            fill_slot,
             candidates,
             index: 0,
         });
@@ -85,6 +105,7 @@ impl App {
         let Some(sess) = self.selector.as_ref() else {
             return;
         };
+        let fill_mode = sess.fill_slot.is_some();
         let total = sess.candidates.len();
         if total == 0 {
             slot_selector::show(
@@ -94,6 +115,7 @@ impl App {
                 0,
                 self.cfg.overview_colors,
                 self.cfg.overview_thumbnails,
+                fill_mode,
             );
             return;
         }
@@ -125,10 +147,11 @@ impl App {
             total,
             self.cfg.overview_colors,
             self.cfg.overview_thumbnails,
+            fill_mode,
         );
     }
 
-    /// Commit: steal the selected candidate window into the active slot.
+    /// Commit: steal the selected candidate window into the active or empty slot.
     pub(crate) unsafe fn selector_commit(&mut self) {
         SEL_OPEN.store(false, Ordering::Relaxed);
         SEL_MOVED.store(false, Ordering::Relaxed);
@@ -139,14 +162,17 @@ impl App {
         let Some(&target) = sess.candidates.get(sess.index) else {
             return;
         };
-        // If the stolen window was minimized, restore it so it can fill the slot immediately.
         if let Some(&h) = self.map.get(&target) {
             if self.hidden.remove(&target) || IsIconic(h).as_bool() {
                 let _ = ShowWindow(h, SW_RESTORE);
                 self.ws.set_hidden(target, false);
             }
         }
-        if self.ws.cur_mut().steal_into_slot(target) {
+        let changed = match sess.fill_slot {
+            Some(slot) => self.ws.cur_mut().fill_empty_slot(target, slot),
+            None => self.ws.cur_mut().steal_into_slot(target),
+        };
+        if changed {
             self.apply();
             if let Some(&h) = self.map.get(&target) {
                 let prev = self.last_fg;
