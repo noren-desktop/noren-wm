@@ -234,6 +234,8 @@ impl App {
         self.sticky.retain(|_, h| safety::alive(*h));
         self.blocked.retain(|_, h| safety::alive(*h));
 
+        let active_focused = self.ws.cur().focused();
+        let mut lost_active_focus = false;
         let gone: Vec<WindowId> = self
             .map
             .keys()
@@ -246,6 +248,9 @@ impl App {
                 // Minimized / hidden / moved to a virtual desktop:
                 // the window still exists, so retain its slot in the strip.
                 if self.hidden.insert(id) {
+                    if active_focused == Some(id) {
+                        lost_active_focus = true;
+                    }
                     self.ws.set_hidden(id, true);
                     self.anim.remove(&id);
                     changed = true;
@@ -253,6 +258,9 @@ impl App {
                 continue;
             }
             // Actually closed.
+            if active_focused == Some(id) {
+                lost_active_focus = true;
+            }
             self.ws.remove_window(id);
             self.map.remove(&id);
             self.hidden.remove(&id);
@@ -389,6 +397,43 @@ impl App {
                 crate::hook::PICK_OPEN.store(false, Ordering::Relaxed);
                 crate::pick_overlay::hide();
             }
+        }
+        // When the focused window in the active workspace closes or minimizes, enforce
+        // deterministic focus priority instead of letting Windows' Z-order hijack us to
+        // a random Space or parked workspace:
+        //   1. Another visible window in the SAME Space
+        //   2. Another Space in the SAME workspace
+        //   3. Only if the active workspace has no visible windows left, switch workspace.
+        if lost_active_focus
+            && !added
+            && self.join_aim.is_none()
+            && self.pick.is_none()
+            && self.selector.is_none()
+        {
+            if self.ws.cur().focused().is_none() {
+                let old = self.ws.active();
+                let next_ws = self
+                    .ws
+                    .adjacent_workspace(old, false)
+                    .or_else(|| self.ws.adjacent_workspace(old, true));
+                if let Some(n) = next_ws {
+                    if self.ws.switch_to(n) {
+                        self.slide = Some(Slide::switching(slide_dir(old, self.ws.active())));
+                        self.update_workspace_tip();
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(next_id) = self.ws.cur().focused() {
+                if let Some(&h) = self.map.get(&next_id) {
+                    if safety::alive(h) {
+                        let _ = SetForegroundWindow(h);
+                        self.last_fg = Some(next_id);
+                    }
+                }
+            }
+            self.refresh_border();
+            return changed || self.drifted();
         }
         // Follow the window focused by the user (click, Alt+Tab, taskbar button).
         // A window in another workspace switches us to that workspace. Ignore
