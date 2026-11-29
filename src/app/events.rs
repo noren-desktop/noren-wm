@@ -15,9 +15,9 @@ use super::{App, JoinAim};
 use crate::consts::{
     DIRS, EVENT_DEBOUNCE_MS, HOTKEY_CHEATSHEET, HOTKEY_CLOSE, HOTKEY_FLOAT, HOTKEY_INSPECT,
     HOTKEY_JOIN_DOWN, HOTKEY_JOIN_LEFT, HOTKEY_MAXIMIZE, HOTKEY_MINIMIZE, HOTKEY_OVERVIEW,
-    HOTKEY_PICK, HOTKEY_SLOT_FILL, HOTKEY_SLOT_SELECT, HOTKEY_SPLIT_LEFT, HOTKEY_SPLIT_RESET,
-    HOTKEY_SPLIT_RIGHT, HOTKEY_STICKY, HOTKEY_WS_GO, HOTKEY_WS_NEXT, HOTKEY_WS_NOOP,
-    HOTKEY_WS_PREV, HOTKEY_WS_SEND, HOTKEY_WS_SEND_NEXT, HOTKEY_WS_SEND_PREV,
+    HOTKEY_PICK, HOTKEY_SLOT_FILL, HOTKEY_SLOT_SELECT, HOTKEY_SPACE_SELECT, HOTKEY_SPLIT_LEFT,
+    HOTKEY_SPLIT_RESET, HOTKEY_SPLIT_RIGHT, HOTKEY_STICKY, HOTKEY_WS_GO, HOTKEY_WS_NEXT,
+    HOTKEY_WS_NOOP, HOTKEY_WS_PREV, HOTKEY_WS_SEND, HOTKEY_WS_SEND_NEXT, HOTKEY_WS_SEND_PREV,
 };
 use crate::winutil::{manageable, wid};
 use crate::{cheatsheet, hook, tray};
@@ -90,9 +90,53 @@ impl App {
         if self.selector.is_some() {
             self.selector_cancel();
         }
+        if id == HOTKEY_SPACE_SELECT {
+            self.toggle_space_select();
+            return;
+        }
         if id == HOTKEY_PICK {
             self.toggle_pick();
             return;
+        }
+        // Space Selection Mode (`Win+Alt+A`): move / send the entire active Space!
+        if self.space_selected {
+            match id {
+                // Win+Alt+Up / Down -> reorder whole Space up/down (stay in select mode!)
+                12 | 13 => {
+                    self.sync();
+                    let dir = DIRS[(id - 10) as usize].1;
+                    if self.ws.cur_mut().move_active_space(dir) {
+                        self.apply();
+                    }
+                    return;
+                }
+                // Win+Ctrl+Left/Right or Win+Ctrl+Shift+Left/Right -> send whole Space to neighbor WS
+                HOTKEY_WS_PREV | HOTKEY_WS_SEND_PREV => {
+                    self.cancel_space_select();
+                    self.send_space_to_workspace_rel(-1);
+                    return;
+                }
+                HOTKEY_WS_NEXT | HOTKEY_WS_SEND_NEXT => {
+                    self.cancel_space_select();
+                    self.send_space_to_workspace_rel(1);
+                    return;
+                }
+                // Win+Ctrl+1-9 or Win+Ctrl+Shift+1-9 -> send whole Space to workspace n
+                n if (HOTKEY_WS_GO..HOTKEY_WS_GO + 9).contains(&n) => {
+                    self.cancel_space_select();
+                    self.send_space_to_workspace((n - HOTKEY_WS_GO) as usize);
+                    return;
+                }
+                n if (HOTKEY_WS_SEND..HOTKEY_WS_SEND + 9).contains(&n) => {
+                    self.cancel_space_select();
+                    self.send_space_to_workspace((n - HOTKEY_WS_SEND) as usize);
+                    return;
+                }
+                _ => {
+                    // Any other window-level action exits Space Selection Mode first.
+                    self.cancel_space_select();
+                }
+            }
         }
         if self.pick.is_some() {
             self.pick_cancel();

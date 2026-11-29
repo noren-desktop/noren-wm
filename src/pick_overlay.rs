@@ -43,6 +43,8 @@ pub enum PickTarget {
     Beside(WindowId),
     /// Place in an empty workspace (or the only window in this workspace).
     EmptyWorkspace,
+    /// Insert a whole Space at Space index `usize` (`0..=space_count`).
+    SpaceSlot(usize),
 }
 
 impl PickTarget {
@@ -52,7 +54,7 @@ impl PickTarget {
             PickTarget::FullAfter(id) => Some(InsertPosition::FullAfter(id)),
             PickTarget::Split(id, first) => Some(InsertPosition::Split(id, first)),
             PickTarget::Beside(id) => Some(InsertPosition::Beside(id)),
-            PickTarget::EmptyWorkspace => None,
+            PickTarget::EmptyWorkspace | PickTarget::SpaceSlot(_) => None,
         }
     }
 }
@@ -236,6 +238,61 @@ pub fn build_slots(ov: &Overview, src: WindowId) -> Vec<PickSlot> {
         });
     }
 
+    slots
+}
+
+/// Build destination slots for dropping an entire Space (`Win+Alt+A` → `Win+Alt+Space`):
+/// one full-width horizontal band at each Space boundary (`0..=space_count`), or one
+/// full-screen slot if the destination workspace is empty.
+pub fn build_space_slots(ov: &Overview) -> Vec<PickSlot> {
+    let w = ov.width.max(1);
+    let sh = ov.space_h.max(ov.view_h).max(1);
+    if ov.items.is_empty() || ov.space_count == 0 {
+        let m = 24;
+        return vec![PickSlot {
+            target: PickTarget::EmptyWorkspace,
+            rect: Rect {
+                x: m,
+                y: m,
+                w: (w - 2 * m).max(40),
+                h: (ov.view_h - 2 * m).max(40),
+            },
+            anchor: None,
+        }];
+    }
+    let anchor_for = |space_idx: usize| -> Option<WindowId> {
+        let s_top = space_idx as i32 * sh;
+        let s_bot = s_top + sh;
+        ov.items
+            .iter()
+            .find(|it| it.rect.y >= s_top && it.rect.y < s_bot)
+            .map(|it| it.id)
+    };
+    let mut slots = Vec::with_capacity(ov.space_count + 1);
+    for idx in 0..=ov.space_count {
+        let y = if idx == 0 {
+            0
+        } else if idx == ov.space_count {
+            (idx as i32 * sh - BAR_H).max(0)
+        } else {
+            idx as i32 * sh - BAR_H / 2
+        };
+        let anchor = if idx < ov.space_count {
+            anchor_for(idx)
+        } else {
+            anchor_for(ov.space_count - 1)
+        };
+        slots.push(PickSlot {
+            target: PickTarget::SpaceSlot(idx),
+            rect: Rect {
+                x: 0,
+                y,
+                w,
+                h: BAR_H,
+            },
+            anchor,
+        });
+    }
     slots
 }
 

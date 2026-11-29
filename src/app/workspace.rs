@@ -97,6 +97,23 @@ impl App {
         }
     }
 
+    /// Send the entire active Space (preserving its layout & split ratio) to workspace `n`.
+    pub(crate) unsafe fn send_space_to_workspace(&mut self, n: usize) {
+        let dir = slide_dir(self.ws.active(), n);
+        if !self.ws.move_active_space_to(n, None).is_empty() {
+            self.slide = Some(Slide::sending(dir));
+            self.after_workspace_change();
+        }
+    }
+
+    /// Send the entire active Space to the previous (`-1`) or next (`+1`) workspace.
+    pub(crate) unsafe fn send_space_to_workspace_rel(&mut self, delta: i32) {
+        if !self.ws.move_active_space_rel(delta).is_empty() {
+            self.slide = Some(Slide::sending(delta.signum()));
+            self.after_workspace_change();
+        }
+    }
+
     unsafe fn after_workspace_change(&mut self) {
         self.apply(); // Unpark the active workspace and park the others.
         self.focus_current();

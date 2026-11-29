@@ -94,6 +94,9 @@ pub(crate) const WM_SEL_COMMIT: u32 = WM_APP + 41;
 /// In-slot Stacked Card Deck selector: cancel.
 pub(crate) const WM_SEL_CANCEL: u32 = WM_APP + 42;
 
+/// Space Selection Mode (`Win+Alt+A`): cancel via Esc.
+pub(crate) const WM_SPACE_SELECT_CANCEL: u32 = WM_APP + 43;
+
 /// Interval (ms) for tracking the cursor while a window is dragged for the snap layouts menu.
 pub(crate) const SNAP_TICK_MS: u32 = 16;
 
@@ -120,6 +123,9 @@ pub(crate) const HOTKEY_SLOT_SELECT: i32 = 56;
 
 /// Win+Alt+Shift+Tab -> in-slot stacked card deck selector for an empty region of the active Space.
 pub(crate) const HOTKEY_SLOT_FILL: i32 = 57;
+
+/// Win+Alt+A -> toggle Space Selection Mode (select all windows in the active Space).
+pub(crate) const HOTKEY_SPACE_SELECT: i32 = 58;
 
 /// Parking x-position for windows in other workspaces: the USER32 lower bound (i16::MIN);
 /// smaller values are clamped to this. Deliberately not -32000 (the old "minimized" position).

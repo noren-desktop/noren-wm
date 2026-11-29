@@ -13,6 +13,8 @@ use crate::pick_overlay::{self, PickSlot, PickTarget};
 
 pub(crate) struct PickSession {
     pub(crate) src: WindowId,
+    /// True when lifting an entire Space (`Win+Alt+A` → `Win+Alt+Space`).
+    pub(crate) whole_space: bool,
     /// App icon for `src` (HICON as isize; 0 = none), captured once when picked up.
     pub(crate) icon: isize,
     pub(crate) slots: Vec<PickSlot>,
@@ -20,7 +22,8 @@ pub(crate) struct PickSession {
 }
 
 impl App {
-    /// Enter / exit lift-and-drop mode for the focused window.
+    /// Enter / exit lift-and-drop mode for the focused window (or the entire active Space
+    /// when Space Selection Mode is active).
     pub(crate) unsafe fn toggle_pick(&mut self) {
         if self.pick.is_some() {
             self.pick_cancel();
@@ -30,6 +33,7 @@ impl App {
         let Some(src) = self.ws.cur().focused() else {
             return;
         };
+        let whole_space = self.space_selected;
         let icon = self
             .map
             .get(&src)
@@ -37,10 +41,15 @@ impl App {
             .map_or(0, |h| pick_overlay::window_icon(h));
         let ov = self.ws.cur().overview();
         let src_rect = ov.items.iter().find(|i| i.id == src).map(|i| i.rect);
-        let slots = pick_overlay::build_slots(&ov, src);
+        let slots = if whole_space {
+            pick_overlay::build_space_slots(&ov)
+        } else {
+            pick_overlay::build_slots(&ov, src)
+        };
         let idx = pick_overlay::initial_slot(&slots, src_rect);
         self.pick = Some(PickSession {
             src,
+            whole_space,
             icon,
             slots,
             idx,
@@ -115,16 +124,22 @@ impl App {
             .get(sess.idx)
             .map_or(0, |s| s.rect.y + s.rect.h / 2);
         let src = sess.src;
+        let whole_space = sess.whole_space;
         let icon = sess.icon;
         if !self.ws.switch_to(next_ws) {
             return;
         }
         self.slide = Some(Slide::switching(slide_dir(cur_ws, self.ws.active())));
         let ov = self.ws.cur().overview();
-        let slots = pick_overlay::build_slots(&ov, src);
+        let slots = if whole_space {
+            pick_overlay::build_space_slots(&ov)
+        } else {
+            pick_overlay::build_slots(&ov, src)
+        };
         let idx = pick_overlay::entry_slot(&slots, forward, cur_y);
         self.pick = Some(PickSession {
             src,
+            whole_space,
             icon,
             slots,
             idx,
@@ -154,20 +169,43 @@ impl App {
             None
         };
 
-        let changed = match slot.target {
-            PickTarget::EmptyWorkspace => {
-                if cross_ws {
-                    self.ws.move_window_to(src, target_ws)
+        let changed = if sess.whole_space {
+            let insert_idx = match slot.target {
+                PickTarget::SpaceSlot(idx) => Some(idx),
+                PickTarget::EmptyWorkspace => Some(0),
+                _ => None,
+            };
+            if cross_ws {
+                if let Some(orig_ws) = src_ws {
+                    self.ws.switch_to(orig_ws);
+                    self.ws.cur_mut().set_focus(src);
+                    let moved = self.ws.move_active_space_to(target_ws, insert_idx);
+                    !moved.is_empty()
                 } else {
                     false
                 }
+            } else {
+                insert_idx.is_some_and(|idx| self.ws.cur_mut().reposition_active_space(idx))
             }
-            other => match other.to_insert_position() {
-                Some(at) if cross_ws => self.ws.move_window_at(src, target_ws, at),
-                Some(at) => self.ws.reposition_window(src, at),
-                None => false,
-            },
+        } else {
+            match slot.target {
+                PickTarget::EmptyWorkspace => {
+                    if cross_ws {
+                        self.ws.move_window_to(src, target_ws)
+                    } else {
+                        false
+                    }
+                }
+                other => match other.to_insert_position() {
+                    Some(at) if cross_ws => self.ws.move_window_at(src, target_ws, at),
+                    Some(at) => self.ws.reposition_window(src, at),
+                    None => false,
+                },
+            }
         };
+        if sess.whole_space {
+            self.cancel_space_select();
+        }
         if !changed {
             self.join_restore_src(src);
             return;

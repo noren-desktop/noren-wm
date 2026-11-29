@@ -114,6 +114,10 @@ pub(crate) struct App {
     pub(crate) focus_border: Option<config::BorderColor>,
     /// Window whose border is currently colored, so it can be restored.
     pub(crate) border_applied: Option<(HWND, u32)>,
+    /// Space Selection Mode (`Win+Alt+A`): all windows in the active Space are selected.
+    pub(crate) space_selected: bool,
+    /// Borders currently highlighted for Space Selection Mode, so they can be restored.
+    pub(crate) space_borders: Vec<(HWND, u32)>,
     pub(crate) overview: Option<OverviewSession>,
     pub(crate) cfg: config::Config,
     /// One-shot timer to rearrange after an event (0 = none).
@@ -174,6 +178,8 @@ impl App {
             anim_ms: DEFAULT_ANIM_MS,
             focus_border: None,
             border_applied: None,
+            space_selected: false,
+            space_borders: Vec::new(),
             overview: None,
             cfg: config::Config::default(),
             reserved: nip::ReservedAreaTracker::default(),
@@ -557,12 +563,82 @@ impl App {
         self.publish_workspace_state();
     }
 
-    /// Color the window CURRENTLY in the foreground (if tiled and focus_border
-    /// is configured), and restore the previous window's border.
-    ///
-    /// Deliberately use the actual foreground, not the strip's focus target: a
-    /// color applied before activation finishes can be lost during activation.
+    /// Toggle Space Selection Mode (`Win+Alt+A`): selects all windows in the active Space.
+    pub(crate) unsafe fn toggle_space_select(&mut self) {
+        if self.space_selected {
+            self.cancel_space_select();
+            return;
+        }
+        self.sync();
+        if self.ws.cur().active_space_window_ids().is_empty() {
+            return;
+        }
+        self.space_selected = true;
+        crate::hook::SPACE_SEL_OPEN.store(true, Ordering::Relaxed);
+        self.refresh_border();
+    }
+
+    /// Exit Space Selection Mode and restore normal focus border.
+    pub(crate) unsafe fn cancel_space_select(&mut self) {
+        if !self.space_selected && self.space_borders.is_empty() {
+            return;
+        }
+        self.space_selected = false;
+        crate::hook::SPACE_SEL_OPEN.store(false, Ordering::Relaxed);
+        self.refresh_border();
+    }
+
+    /// Color the window CURRENTLY in the foreground (or all windows in the active Space
+    /// when Space Selection Mode is active), and restore previous borders.
     pub(crate) unsafe fn refresh_border(&mut self) {
+        if self.space_selected && self.join_aim.is_none() {
+            // Clear any single-window border tracking first (we'll re-apply via space_borders).
+            if let Some((old, _)) = self.border_applied.take() {
+                if safety::alive(old) {
+                    set_border(old, safety::DWM_COLOR_DEFAULT);
+                }
+            }
+            let color = self
+                .cfg
+                .join_border
+                .or(self.focus_border)
+                .map(crate::theme::resolve_border_color)
+                .unwrap_or_else(|| {
+                    crate::theme::Palette::resolve(self.cfg.overview_colors).accent
+                });
+            let want_list: Vec<(HWND, u32)> = self
+                .ws
+                .cur()
+                .active_space_window_ids()
+                .into_iter()
+                .filter_map(|id| self.map.get(&id).copied())
+                .filter(|&h| safety::alive(h))
+                .map(|h| (h, color))
+                .collect();
+            if want_list == self.space_borders {
+                return;
+            }
+            for &(old, _) in &self.space_borders {
+                if !want_list.iter().any(|&(h, _)| h == old) && safety::alive(old) {
+                    set_border(old, safety::DWM_COLOR_DEFAULT);
+                }
+            }
+            for &(h, c) in &want_list {
+                set_border(h, c);
+            }
+            self.space_borders = want_list;
+            return;
+        }
+
+        // Restore any borders left over from Space Selection Mode.
+        if !self.space_borders.is_empty() {
+            for (old, _) in self.space_borders.drain(..) {
+                if safety::alive(old) {
+                    set_border(old, safety::DWM_COLOR_DEFAULT);
+                }
+            }
+        }
+
         let want = if let Some(aim) = self.join_aim {
             let color = self
                 .cfg

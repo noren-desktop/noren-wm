@@ -17,7 +17,7 @@ use crate::consts::{
     DIRS, HOTKEY_OVERVIEW, HOTKEY_PICK, HOTKEY_QUIT, HOTKEY_SLOT_FILL, HOTKEY_SLOT_SELECT,
     HOTKEY_WS_GO, HOTKEY_WS_NEXT, HOTKEY_WS_PREV, WM_ACTION, WM_JOIN_CANCEL, WM_JOIN_COMMIT,
     WM_PICK_ACCEPT, WM_PICK_CANCEL, WM_PICK_MOVE, WM_SEL_CANCEL, WM_SEL_COMMIT, WM_SEL_STEP,
-    WM_SNAP_CANCEL, WM_WINEVENT,
+    WM_SNAP_CANCEL, WM_SPACE_SELECT_CANCEL, WM_WINEVENT,
 };
 use crate::{overview, tray};
 
@@ -50,6 +50,9 @@ pub(crate) static PICK_OPEN: AtomicBool = AtomicBool::new(false);
 pub(crate) static SEL_OPEN: AtomicBool = AtomicBool::new(false);
 /// Selection has moved while holding Win; releasing Win commits immediately.
 pub(crate) static SEL_MOVED: AtomicBool = AtomicBool::new(false);
+
+/// Space Selection Mode (`Win+Alt+A`) is active: plain Esc cancels it.
+pub(crate) static SPACE_SEL_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// `join` targeting mode is active (kept in case modifier-hold mode is used again):
 /// releasing any modifier in `JOIN_MODS` sends `WM_JOIN_COMMIT`; Esc cancels.
@@ -347,20 +350,34 @@ pub(crate) unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: 
                     }
                 }
             }
-            // Esc without modifiers closes the snap layouts window list.
+            // Esc without modifiers closes the snap layouts window list or cancels Space Selection Mode.
             if down
                 && vk == VK_ESCAPE.0
-                && SNAP_OPEN.load(Ordering::Relaxed)
                 && !WIN_DOWN.load(Ordering::Relaxed)
                 && held_mods() == 0
             {
-                let _ = PostThreadMessageW(
-                    MAIN_THREAD.load(Ordering::Relaxed),
-                    WM_SNAP_CANCEL,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-                return LRESULT(1);
+                if SNAP_OPEN.load(Ordering::Relaxed) {
+                    let _ = PostThreadMessageW(
+                        MAIN_THREAD.load(Ordering::Relaxed),
+                        WM_SNAP_CANCEL,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                    return LRESULT(1);
+                }
+                if SPACE_SEL_OPEN.load(Ordering::Relaxed)
+                    && !OV_OPEN.load(Ordering::Relaxed)
+                    && !PICK_OPEN.load(Ordering::Relaxed)
+                    && !SEL_OPEN.load(Ordering::Relaxed)
+                {
+                    let _ = PostThreadMessageW(
+                        MAIN_THREAD.load(Ordering::Relaxed),
+                        WM_SPACE_SELECT_CANCEL,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                    return LRESULT(1);
+                }
             }
             if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
                 WIN_DOWN.store(down, Ordering::Relaxed);

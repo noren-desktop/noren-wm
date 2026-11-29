@@ -71,7 +71,8 @@ use crate::app::App;
 use crate::consts::{
     DIRS, HOTKEY_FLOAT, HOTKEY_INSPECT, HOTKEY_MAXIMIZE, HOTKEY_OVERVIEW, HOTKEY_QUIT, RECHECK_MS,
     WM_ACTION, WM_JOIN_CANCEL, WM_JOIN_COMMIT, WM_PICK_ACCEPT, WM_PICK_CANCEL, WM_PICK_MOVE,
-    WM_SEL_CANCEL, WM_SEL_COMMIT, WM_SEL_STEP, WM_SNAP_CANCEL, WM_SNAP_PICK, WM_WINEVENT,
+    WM_SEL_CANCEL, WM_SEL_COMMIT, WM_SEL_STEP, WM_SNAP_CANCEL, WM_SNAP_PICK,
+    WM_SPACE_SELECT_CANCEL, WM_WINEVENT,
 };
 use crate::hook::{win_event_proc, KeyboardHookThread, MAIN_THREAD};
 use crate::winutil::{release_single_instance, single_instance};
@@ -353,6 +354,7 @@ fn main() {
                 WM_SEL_STEP => app.selector_step(msg.wParam.0 != 0),
                 WM_SEL_COMMIT => app.selector_commit(),
                 WM_SEL_CANCEL => app.selector_cancel(),
+                WM_SPACE_SELECT_CANCEL => app.cancel_space_select(),
                 WM_WINEVENT => {
                     if !tray::PAUSED.load(Ordering::Relaxed) {
                         app.on_event(msg.wParam.0 as u32, HWND(msg.lParam.0 as *mut c_void));
