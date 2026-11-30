@@ -245,10 +245,15 @@ impl App {
         for id in gone {
             let h = self.map[&id];
             if safety::alive(h) {
-                // Minimized / hidden / moved to a virtual desktop:
+                // Minimized / hidden / native fullscreen (dropped WS_CAPTION):
                 // the window still exists, so retain its slot in the strip.
                 if self.hidden.insert(id) {
-                    if active_focused == Some(id) {
+                    // Only steal focus away if the window actually minimized or hid —
+                    // NOT when it entered native fullscreen (still visible & foreground).
+                    if active_focused == Some(id)
+                        && (IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool())
+                        && GetForegroundWindow() != h
+                    {
                         lost_active_focus = true;
                     }
                     self.ws.set_hidden(id, true);
