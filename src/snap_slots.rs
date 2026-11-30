@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use layout::Rect;
+use layout::{Dir, Rect};
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -75,6 +75,8 @@ struct Panel {
     slot: u64,
     cards: Vec<Card>,
     hover: Option<usize>,
+    /// Keyboard-selected card index (only one panel has `Some` at a time).
+    selected: Option<usize>,
     thumbs: Vec<isize>,
     anim_start: Option<Instant>,
 }
@@ -136,6 +138,50 @@ pub(crate) fn card_grid(n: usize, w: i32, h: i32) -> Vec<Rect> {
         w: aw,
         h: ah,
     }]
+}
+
+/// Spatial arrow-key navigation across cards inside one Snap Assist panel.
+pub(crate) fn step_card(rects: &[Rect], cur: usize, dir: Dir) -> usize {
+    if rects.is_empty() {
+        return 0;
+    }
+    let cur = cur.min(rects.len() - 1);
+    let c = rects[cur];
+    let cx = c.x + c.w / 2;
+    let cy = c.y + c.h / 2;
+
+    let mut best: Option<(i64, usize)> = None;
+    for (i, r) in rects.iter().enumerate() {
+        if i == cur {
+            continue;
+        }
+        let tx = r.x + r.w / 2;
+        let ty = r.y + r.h / 2;
+        let dx = tx - cx;
+        let dy = ty - cy;
+        let (primary, secondary) = match dir {
+            Dir::Left => (-dx, dy.abs()),
+            Dir::Right => (dx, dy.abs()),
+            Dir::Up => (-dy, dx.abs()),
+            Dir::Down => (dy, dx.abs()),
+        };
+        if primary <= 0 {
+            continue;
+        }
+        let score = (primary as i64) + (secondary as i64) * 3;
+        let cand = (score, i);
+        if best.map_or(true, |b| cand < b) {
+            best = Some(cand);
+        }
+    }
+    if let Some((_, idx)) = best {
+        return idx;
+    }
+    match dir {
+        Dir::Right => (cur + 1) % rects.len(),
+        Dir::Left => (cur + rects.len() - 1) % rects.len(),
+        Dir::Up | Dir::Down => cur,
+    }
 }
 
 fn point_in(r: &RECT, x: i32, y: i32) -> bool {
@@ -233,14 +279,24 @@ unsafe fn paint(hwnd: HWND) {
     let colors = COLORS.lock().map(|c| *c).unwrap_or_default();
 
     if let Ok(g) = PANELS.lock() {
+        let multi = g.len() > 1;
         if let Some(p) = g.iter().find(|p| p.hwnd == hwnd.0 as isize) {
             let pal = Palette::resolve(colors);
             let mut canvas = Canvas::new(hdc, client);
             canvas.fill_rect(client, pal.surface, 255);
+            if multi && p.selected.is_some() {
+                let inset = RECT {
+                    left: client.left + 2,
+                    top: client.top + 2,
+                    right: client.right - 2,
+                    bottom: client.bottom - 2,
+                };
+                canvas.stroke_round_rect(inset, 10.0, pal.accent, 200, 2.0);
+            }
             let font = HFONT(FONT.load(Ordering::Relaxed) as *mut _);
 
             for (i, c) in p.cards.iter().enumerate() {
-                let hot = p.hover == Some(i);
+                let hot = p.hover == Some(i) || p.selected == Some(i);
                 let fill = if hot {
                     theme::mix(pal.card_hover, pal.accent, 12)
                 } else {
@@ -488,11 +544,17 @@ pub unsafe fn show(
                 band,
             });
         }
+        let selected = if panels.is_empty() && !cards.is_empty() {
+            Some(0)
+        } else {
+            None
+        };
         panels.push(Panel {
             hwnd: hw,
             slot: view.slot,
             cards,
             hover: None,
+            selected,
             thumbs,
             anim_start: anim.then_some(now),
         });
@@ -522,6 +584,83 @@ pub unsafe fn show(
             let _ = SetTimer(Some(h), ANIM_TIMER_ID, ANIM_TICK_MS, None);
         }
     }
+}
+
+/// Move the keyboard card selection inside the active Snap Assist panel.
+pub unsafe fn move_selection(dir: Dir) {
+    let mut dirty: Option<isize> = None;
+    if let Ok(mut g) = PANELS.lock() {
+        if let Some(p) = g.iter_mut().find(|p| p.selected.is_some()) {
+            let rects: Vec<Rect> = p
+                .cards
+                .iter()
+                .map(|c| Rect {
+                    x: c.rect.left,
+                    y: c.rect.top,
+                    w: c.rect.right - c.rect.left,
+                    h: c.rect.bottom - c.rect.top,
+                })
+                .collect();
+            let cur = p.selected.unwrap_or(0);
+            let next = step_card(&rects, cur, dir);
+            if Some(next) != p.selected {
+                p.selected = Some(next);
+                dirty = Some(p.hwnd);
+            }
+        }
+    }
+    if let Some(hw) = dirty {
+        let _ = InvalidateRect(Some(HWND(hw as *mut _)), None, false);
+    }
+}
+
+/// Tab / Shift+Tab in Snap Assist: switch active empty-slot panel when multiple empty
+/// slots exist, or cycle cards linearly when there is only one empty slot.
+pub unsafe fn tab_selection(forward: bool) {
+    let mut dirty: Vec<isize> = Vec::new();
+    if let Ok(mut g) = PANELS.lock() {
+        if g.is_empty() {
+            return;
+        }
+        let active_idx = g.iter().position(|p| p.selected.is_some()).unwrap_or(0);
+        if g.len() > 1 {
+            let next_idx = if forward {
+                (active_idx + 1) % g.len()
+            } else {
+                (active_idx + g.len() - 1) % g.len()
+            };
+            g[active_idx].selected = None;
+            dirty.push(g[active_idx].hwnd);
+            if !g[next_idx].cards.is_empty() {
+                g[next_idx].selected = Some(0);
+                dirty.push(g[next_idx].hwnd);
+            }
+        } else {
+            let p = &mut g[0];
+            if !p.cards.is_empty() {
+                let cur = p.selected.unwrap_or(0);
+                let next = if forward {
+                    (cur + 1) % p.cards.len()
+                } else {
+                    (cur + p.cards.len() - 1) % p.cards.len()
+                };
+                p.selected = Some(next);
+                dirty.push(p.hwnd);
+            }
+        }
+    }
+    for hw in dirty {
+        let _ = InvalidateRect(Some(HWND(hw as *mut _)), None, false);
+    }
+}
+
+/// Currently keyboard-selected `(window_id, slot_id)`, if any.
+pub fn current_selection() -> Option<(u64, u64)> {
+    let g = PANELS.lock().ok()?;
+    let p = g.iter().find(|p| p.selected.is_some())?;
+    let idx = p.selected?;
+    let card = p.cards.get(idx)?;
+    Some((card.id, p.slot))
 }
 
 /// Hide all panels and release their thumbnails.
@@ -591,5 +730,19 @@ mod tests {
     #[test]
     fn nothing_to_show_gives_no_cards() {
         assert!(card_grid(0, 900, 700).is_empty());
+    }
+
+    #[test]
+    fn step_card_navigates_grid_and_wraps_horizontally() {
+        // 2x2 grid of cards
+        let cards = card_grid(4, 900, 700);
+        assert_eq!(cards.len(), 4);
+        assert_eq!(step_card(&cards, 0, Dir::Right), 1);
+        assert_eq!(step_card(&cards, 1, Dir::Down), 3);
+        assert_eq!(step_card(&cards, 3, Dir::Left), 2);
+        assert_eq!(step_card(&cards, 2, Dir::Up), 0);
+        // Horizontal wrap
+        assert_eq!(step_card(&cards, 0, Dir::Left), 3);
+        assert_eq!(step_card(&cards, 3, Dir::Right), 0);
     }
 }

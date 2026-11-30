@@ -71,7 +71,9 @@ use crate::app::App;
 use crate::consts::{
     DIRS, HOTKEY_FLOAT, HOTKEY_INSPECT, HOTKEY_MAXIMIZE, HOTKEY_OVERVIEW, HOTKEY_QUIT, RECHECK_MS,
     WM_ACTION, WM_JOIN_CANCEL, WM_JOIN_COMMIT, WM_PICK_ACCEPT, WM_PICK_CANCEL, WM_PICK_MOVE,
-    WM_SEL_CANCEL, WM_SEL_COMMIT, WM_SEL_STEP, WM_SNAP_CANCEL, WM_SNAP_PICK,
+    WM_SEL_CANCEL, WM_SEL_COMMIT, WM_SEL_STEP, WM_SNAP_ASSIST_ACCEPT, WM_SNAP_ASSIST_MOVE,
+    WM_SNAP_ASSIST_TAB, WM_SNAP_CANCEL, WM_SNAP_MENU_ACCEPT, WM_SNAP_MENU_CANCEL,
+    WM_SNAP_MENU_CYCLE, WM_SNAP_MENU_MOVE, WM_SNAP_MENU_PRESET, WM_SNAP_PICK,
     WM_SPACE_SELECT_CANCEL, WM_WINEVENT,
 };
 use crate::hook::{win_event_proc, KeyboardHookThread, MAIN_THREAD};
@@ -346,6 +348,14 @@ fn main() {
                 overview::WM_OV_ZOOM => app.overview_zoom(),
                 WM_SNAP_PICK => app.snap_assist_pick(msg.wParam.0 as u64, msg.lParam.0 as u64),
                 WM_SNAP_CANCEL => app.snap_assist_end(true),
+                WM_SNAP_ASSIST_MOVE => app.snap_assist_move(msg.wParam.0),
+                WM_SNAP_ASSIST_TAB => app.snap_assist_tab(msg.wParam.0 != 0),
+                WM_SNAP_ASSIST_ACCEPT => app.snap_assist_accept(),
+                WM_SNAP_MENU_MOVE => app.snap_menu_kb_move(msg.wParam.0),
+                WM_SNAP_MENU_CYCLE => app.snap_menu_kb_cycle(msg.wParam.0 != 0),
+                WM_SNAP_MENU_PRESET => app.snap_menu_kb_preset(msg.wParam.0),
+                WM_SNAP_MENU_ACCEPT => app.snap_menu_kb_accept(),
+                WM_SNAP_MENU_CANCEL => app.snap_menu_kb_cancel(),
                 WM_JOIN_COMMIT => app.join_commit(),
                 WM_JOIN_CANCEL => app.join_cancel(),
                 WM_PICK_MOVE => app.pick_move(msg.wParam.0),

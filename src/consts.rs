@@ -97,6 +97,30 @@ pub(crate) const WM_SEL_CANCEL: u32 = WM_APP + 42;
 /// Space Selection Mode (`Win+Alt+A`): cancel via Esc.
 pub(crate) const WM_SPACE_SELECT_CANCEL: u32 = WM_APP + 43;
 
+/// Keyboard Snap Layouts menu (`Win+Z`): move selection with arrows (wParam = index in `DIRS`).
+pub(crate) const WM_SNAP_MENU_MOVE: u32 = WM_APP + 44;
+
+/// Keyboard Snap Layouts menu (`Win+Z`): cycle zone forward (wParam = 1) or backward (wParam = 0).
+pub(crate) const WM_SNAP_MENU_CYCLE: u32 = WM_APP + 45;
+
+/// Keyboard Snap Layouts menu (`Win+Z`): jump to preset index (wParam = 0..8).
+pub(crate) const WM_SNAP_MENU_PRESET: u32 = WM_APP + 46;
+
+/// Keyboard Snap Layouts menu (`Win+Z`): apply highlighted zone.
+pub(crate) const WM_SNAP_MENU_ACCEPT: u32 = WM_APP + 47;
+
+/// Keyboard Snap Layouts menu (`Win+Z`): cancel and close menu.
+pub(crate) const WM_SNAP_MENU_CANCEL: u32 = WM_APP + 48;
+
+/// Snap Assist keyboard navigation: move card selection (wParam = index in `DIRS`).
+pub(crate) const WM_SNAP_ASSIST_MOVE: u32 = WM_APP + 49;
+
+/// Snap Assist keyboard navigation: Tab / Shift+Tab across empty slots or cards (wParam = 1 forward, 0 back).
+pub(crate) const WM_SNAP_ASSIST_TAB: u32 = WM_APP + 50;
+
+/// Snap Assist keyboard navigation: pick currently highlighted card.
+pub(crate) const WM_SNAP_ASSIST_ACCEPT: u32 = WM_APP + 51;
+
 /// Interval (ms) for tracking the cursor while a window is dragged for the snap layouts menu.
 pub(crate) const SNAP_TICK_MS: u32 = 16;
 
@@ -126,6 +150,9 @@ pub(crate) const HOTKEY_SLOT_FILL: i32 = 57;
 
 /// Win+Alt+A -> toggle Space Selection Mode (select all windows in the active Space).
 pub(crate) const HOTKEY_SPACE_SELECT: i32 = 58;
+
+/// Win+Z -> open keyboard-driven Snap Layouts preset menu.
+pub(crate) const HOTKEY_SNAP_MENU: i32 = 59;
 
 /// Parking x-position for windows in other workspaces: the USER32 lower bound (i16::MIN);
 /// smaller values are clamped to this. Deliberately not -32000 (the old "minimized" position).

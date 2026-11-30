@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use layout::{Rect, SnapPreset};
+use layout::{Dir, Rect, SnapPreset};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -156,6 +156,108 @@ pub fn hit(l: &MenuLayout, x: i32, y: i32) -> Option<(usize, usize)> {
 pub fn inside(l: &MenuLayout, x: i32, y: i32, margin: i32) -> bool {
     let p = l.panel;
     x >= p.x - margin && x < p.x + p.w + margin && y >= p.y - margin && y < p.y + p.h + margin
+}
+
+/// First valid `(preset, zone)` in the menu, if any.
+pub fn first_zone(l: &MenuLayout) -> Option<(usize, usize)> {
+    l.thumbs
+        .iter()
+        .enumerate()
+        .find_map(|(pi, t)| (!t.zones.is_empty()).then_some((pi, 0)))
+}
+
+/// Linearly cycle through all zones across all presets (Tab / Shift+Tab).
+pub fn cycle_zone(l: &MenuLayout, cur: (usize, usize), forward: bool) -> (usize, usize) {
+    let mut all = Vec::new();
+    for (pi, t) in l.thumbs.iter().enumerate() {
+        for zi in 0..t.zones.len() {
+            all.push((pi, zi));
+        }
+    }
+    if all.is_empty() {
+        return cur;
+    }
+    let idx = all.iter().position(|&p| p == cur).unwrap_or(0);
+    let next = if forward {
+        (idx + 1) % all.len()
+    } else {
+        (idx + all.len() - 1) % all.len()
+    };
+    all[next]
+}
+
+/// Jump to preset `preset_idx` (0-based, e.g. from keys `1..9`). If already in that
+/// preset, advance to its next zone so repeated presses cycle within the preset.
+pub fn preset_zone(
+    l: &MenuLayout,
+    cur: (usize, usize),
+    preset_idx: usize,
+) -> Option<(usize, usize)> {
+    let thumb = l.thumbs.get(preset_idx)?;
+    if thumb.zones.is_empty() {
+        return None;
+    }
+    if cur.0 == preset_idx {
+        Some((preset_idx, (cur.1 + 1) % thumb.zones.len()))
+    } else {
+        Some((preset_idx, 0))
+    }
+}
+
+/// Spatial arrow-key navigation across zones in `MenuLayout`.
+/// Moves between zones within a preset and seamlessly crosses into neighboring presets
+/// or rows. Left/Right wraps around if at the horizontal boundary of the menu.
+pub fn step_zone(l: &MenuLayout, cur: (usize, usize), dir: Dir) -> (usize, usize) {
+    let Some(cur_zone) = l.thumbs.get(cur.0).and_then(|t| t.zones.get(cur.1)) else {
+        return first_zone(l).unwrap_or(cur);
+    };
+    let cx = cur_zone.cell.x + cur_zone.cell.w / 2;
+    let cy = cur_zone.cell.y + cur_zone.cell.h / 2;
+    let cur_row_y = l.thumbs[cur.0].rect.y;
+
+    let mut best: Option<(i64, usize, usize)> = None;
+    for (pi, t) in l.thumbs.iter().enumerate() {
+        // Horizontal movement stays within the same visual row of preset thumbnails.
+        if matches!(dir, Dir::Left | Dir::Right) && t.rect.y != cur_row_y {
+            continue;
+        }
+        for (zi, z) in t.zones.iter().enumerate() {
+            if (pi, zi) == cur {
+                continue;
+            }
+            let tx = z.cell.x + z.cell.w / 2;
+            let ty = z.cell.y + z.cell.h / 2;
+            let dx = tx - cx;
+            let dy = ty - cy;
+            let (primary, secondary) = match dir {
+                Dir::Left => (-dx, dy.abs()),
+                Dir::Right => (dx, dy.abs()),
+                Dir::Up => (-dy, dx.abs()),
+                Dir::Down => (dy, dx.abs()),
+            };
+            if primary <= 0 {
+                continue;
+            }
+            // Strongly prefer aligned zones along the movement axis, with a small bonus
+            // for staying in the same preset when moving between adjacent internal zones.
+            let cross_preset_penalty = if pi == cur.0 { 0 } else { 40 };
+            let score = (primary as i64) + (secondary as i64) * 3 + cross_preset_penalty;
+            let cand = (score, pi, zi);
+            if best.map_or(true, |b| cand < b) {
+                best = Some(cand);
+            }
+        }
+    }
+
+    if let Some((_, pi, zi)) = best {
+        return (pi, zi);
+    }
+    // Wrap horizontally via linear cycle so pressing Right/Left at the end flows smoothly.
+    match dir {
+        Dir::Right => cycle_zone(l, cur, true),
+        Dir::Left => cycle_zone(l, cur, false),
+        Dir::Up | Dir::Down => cur,
+    }
 }
 
 const ANIM_TIMER_ID: usize = 1;
@@ -561,5 +663,44 @@ mod tests {
         let l = layout_menu(work(), &[], 1.0);
         assert!(l.thumbs.is_empty());
         assert_eq!(hit(&l, 10, 10), None);
+        assert_eq!(first_zone(&l), None);
+    }
+
+    #[test]
+    fn step_zone_navigates_within_and_across_presets() {
+        let ps = vec![
+            SnapPreset::parse("halves", "L, R").unwrap(),
+            SnapPreset::parse("focus", "L, R:50%, R:50%").unwrap(),
+        ];
+        let l = layout_menu(work(), &ps, 1.0);
+        assert_eq!(first_zone(&l), Some((0, 0)));
+        // Halves L -> Halves R -> Focus L
+        assert_eq!(step_zone(&l, (0, 0), Dir::Right), (0, 1));
+        assert_eq!(step_zone(&l, (0, 1), Dir::Right), (1, 0));
+        // Focus L -> Focus TR -> Focus BR
+        assert_eq!(step_zone(&l, (1, 0), Dir::Right), (1, 1));
+        assert_eq!(step_zone(&l, (1, 1), Dir::Down), (1, 2));
+        assert_eq!(step_zone(&l, (1, 2), Dir::Up), (1, 1));
+        assert_eq!(step_zone(&l, (1, 2), Dir::Left), (1, 0));
+        // Wrapping at horizontal boundary
+        assert_eq!(step_zone(&l, (0, 0), Dir::Left), (1, 2));
+    }
+
+    #[test]
+    fn cycle_zone_and_preset_zone_work() {
+        let ps = vec![
+            SnapPreset::parse("halves", "L, R").unwrap(),
+            SnapPreset::parse("grid", "L:50%, L:50%, R").unwrap(),
+        ];
+        let l = layout_menu(work(), &ps, 1.0);
+        assert_eq!(cycle_zone(&l, (0, 0), true), (0, 1));
+        assert_eq!(cycle_zone(&l, (0, 1), true), (1, 0));
+        assert_eq!(cycle_zone(&l, (0, 0), false), (1, 2));
+
+        // Pressing 2 jumps to preset 1 zone 0; pressing 2 again cycles within preset 1.
+        assert_eq!(preset_zone(&l, (0, 0), 1), Some((1, 0)));
+        assert_eq!(preset_zone(&l, (1, 0), 1), Some((1, 1)));
+        assert_eq!(preset_zone(&l, (1, 2), 1), Some((1, 0)));
+        assert_eq!(preset_zone(&l, (0, 0), 5), None);
     }
 }

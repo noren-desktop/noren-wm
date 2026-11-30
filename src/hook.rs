@@ -15,9 +15,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::bindings::{self, ALT, CTRL, SHIFT, WIN};
 use crate::consts::{
     DIRS, HOTKEY_OVERVIEW, HOTKEY_PICK, HOTKEY_QUIT, HOTKEY_SLOT_FILL, HOTKEY_SLOT_SELECT,
-    HOTKEY_WS_GO, HOTKEY_WS_NEXT, HOTKEY_WS_PREV, WM_ACTION, WM_JOIN_CANCEL, WM_JOIN_COMMIT,
-    WM_PICK_ACCEPT, WM_PICK_CANCEL, WM_PICK_MOVE, WM_SEL_CANCEL, WM_SEL_COMMIT, WM_SEL_STEP,
-    WM_SNAP_CANCEL, WM_SPACE_SELECT_CANCEL, WM_WINEVENT,
+    HOTKEY_SNAP_MENU, HOTKEY_WS_GO, HOTKEY_WS_NEXT, HOTKEY_WS_PREV, WM_ACTION, WM_JOIN_CANCEL,
+    WM_JOIN_COMMIT, WM_PICK_ACCEPT, WM_PICK_CANCEL, WM_PICK_MOVE, WM_SEL_CANCEL, WM_SEL_COMMIT,
+    WM_SEL_STEP, WM_SNAP_ASSIST_ACCEPT, WM_SNAP_ASSIST_MOVE, WM_SNAP_ASSIST_TAB, WM_SNAP_CANCEL,
+    WM_SNAP_MENU_ACCEPT, WM_SNAP_MENU_CANCEL, WM_SNAP_MENU_CYCLE, WM_SNAP_MENU_MOVE,
+    WM_SNAP_MENU_PRESET, WM_SPACE_SELECT_CANCEL, WM_WINEVENT,
 };
 use crate::{overview, tray};
 
@@ -37,6 +39,10 @@ pub(crate) static OV_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Snap layouts window list is visible: Esc cancels it (the key is swallowed).
 pub(crate) static SNAP_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Keyboard Snap Layouts preset menu (`Win+Z`) is open: arrows / Tab / 1-9 select,
+/// Enter / Space applies, Esc / Win+Z cancels.
+pub(crate) static SNAP_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Selection has moved since the overview opened. If Win is released in this state,
 /// jump directly to the selected window (Alt+Tab style).
@@ -188,6 +194,56 @@ pub(crate) unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: 
             let vk = k.vkCode as u16;
             if !down && HELD_VK.load(Ordering::Relaxed) == vk {
                 HELD_VK.store(0, Ordering::Relaxed);
+            }
+            // Keyboard Snap Layouts menu (`Win+Z`): arrows / Tab / 1-9 select a zone,
+            // Enter / Space applies it, Esc / Win+Z cancels. Win+Ctrl+Esc remains emergency exit.
+            if SNAP_MENU_OPEN.load(Ordering::Relaxed) {
+                let win = WIN_DOWN.load(Ordering::Relaxed);
+                let held = held_mods();
+                let shift = held & SHIFT != 0;
+                let emergency_quit = vk == VK_ESCAPE.0 && win && (held & CTRL != 0);
+                let bound = if win {
+                    bindings::lookup_active(WIN | held, vk)
+                } else if held != 0 {
+                    bindings::lookup_active(held, vk)
+                } else {
+                    None
+                };
+                if !emergency_quit {
+                    let action = if bound == Some(HOTKEY_SNAP_MENU) {
+                        Some((WM_SNAP_MENU_CANCEL, 0usize, false))
+                    } else if let Some(i) = arrow_index(vk).filter(|_| held & CTRL == 0) {
+                        Some((WM_SNAP_MENU_MOVE, i as usize, true))
+                    } else if vk == VK_TAB.0 && !win && (held & (CTRL | ALT) == 0) {
+                        Some((WM_SNAP_MENU_CYCLE, usize::from(!shift), true))
+                    } else if (0x31..=0x39).contains(&vk) && !win && held == 0 {
+                        Some((WM_SNAP_MENU_PRESET, (vk - 0x31) as usize, false))
+                    } else if vk == VK_RETURN.0 || (vk == VK_SPACE.0 && !win && held == 0) {
+                        Some((WM_SNAP_MENU_ACCEPT, 0, false))
+                    } else if vk == VK_ESCAPE.0 {
+                        Some((WM_SNAP_MENU_CANCEL, 0, false))
+                    } else {
+                        None
+                    };
+                    if let Some((msg, wp, repeat_ok)) = action {
+                        if down {
+                            let repeat = HELD_VK.swap(vk, Ordering::Relaxed) == vk;
+                            if repeat && !repeat_ok {
+                                return LRESULT(1);
+                            }
+                            let _ = PostThreadMessageW(
+                                MAIN_THREAD.load(Ordering::Relaxed),
+                                msg,
+                                WPARAM(wp),
+                                LPARAM(0),
+                            );
+                            if win {
+                                cancel_start_menu();
+                            }
+                        }
+                        return LRESULT(1);
+                    }
+                }
             }
             // In-slot Stacked Card Deck selector (`Win+Alt+Tab`): arrows / Tab / trigger key
             // cycle cards, Enter / Space / releasing Win or Alt (after stepping) commits, Esc cancels.
@@ -350,21 +406,48 @@ pub(crate) unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: 
                     }
                 }
             }
-            // Esc without modifiers closes the snap layouts window list or cancels Space Selection Mode.
+            // Snap Assist window list is open: arrows select cards, Tab switches empty slots
+            // (or cycles cards), Enter / Space picks the selected window, Esc cancels.
+            if SNAP_OPEN.load(Ordering::Relaxed) {
+                let win = WIN_DOWN.load(Ordering::Relaxed);
+                let held = held_mods();
+                let shift = held & SHIFT != 0;
+                let emergency_quit = vk == VK_ESCAPE.0 && win && (held & CTRL != 0);
+                if !emergency_quit && !win && (held & (CTRL | ALT) == 0) {
+                    let action = if let Some(i) = arrow_index(vk) {
+                        Some((WM_SNAP_ASSIST_MOVE, i as usize, true))
+                    } else if vk == VK_TAB.0 {
+                        Some((WM_SNAP_ASSIST_TAB, usize::from(!shift), true))
+                    } else if vk == VK_RETURN.0 || (vk == VK_SPACE.0 && held == 0) {
+                        Some((WM_SNAP_ASSIST_ACCEPT, 0, false))
+                    } else if vk == VK_ESCAPE.0 {
+                        Some((WM_SNAP_CANCEL, 0, false))
+                    } else {
+                        None
+                    };
+                    if let Some((msg, wp, repeat_ok)) = action {
+                        if down {
+                            let repeat = HELD_VK.swap(vk, Ordering::Relaxed) == vk;
+                            if repeat && !repeat_ok {
+                                return LRESULT(1);
+                            }
+                            let _ = PostThreadMessageW(
+                                MAIN_THREAD.load(Ordering::Relaxed),
+                                msg,
+                                WPARAM(wp),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                }
+            }
+            // Esc without modifiers cancels Space Selection Mode.
             if down
                 && vk == VK_ESCAPE.0
                 && !WIN_DOWN.load(Ordering::Relaxed)
                 && held_mods() == 0
             {
-                if SNAP_OPEN.load(Ordering::Relaxed) {
-                    let _ = PostThreadMessageW(
-                        MAIN_THREAD.load(Ordering::Relaxed),
-                        WM_SNAP_CANCEL,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                    return LRESULT(1);
-                }
                 if SPACE_SEL_OPEN.load(Ordering::Relaxed)
                     && !OV_OPEN.load(Ordering::Relaxed)
                     && !PICK_OPEN.load(Ordering::Relaxed)

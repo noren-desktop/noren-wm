@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub(crate) use self::actions::show_config_problems;
 use self::anim::Anim;
 use self::pick::PickSession;
-use self::snap::{SnapAssist, SnapDrag};
+use self::snap::{SnapAssist, SnapDrag, SnapMenuKb};
 use crate::consts::{DEFAULT_ANIM_MS, EVENT_DEBOUNCE_MS};
 use crate::hook::OVERVIEW_VK;
 use crate::winutil::{
@@ -134,6 +134,8 @@ pub(crate) struct App {
     pub(crate) snap_timer: usize,
     /// Window-list session for empty preset zones.
     pub(crate) snap_assist: Option<SnapAssist>,
+    /// Keyboard-driven Snap Layouts menu (`Win+Z`).
+    pub(crate) snap_kb: Option<SnapMenuKb>,
     /// `join` targeting mode (hold modifier + arrows, release to join).
     pub(crate) join_aim: Option<JoinAim>,
     /// Lift-and-drop (`pick`) mode with an overlay marker on the desktop.
@@ -171,6 +173,7 @@ impl App {
             snap_drag: None,
             snap_timer: 0,
             snap_assist: None,
+            snap_kb: None,
             join_aim: None,
             pick: None,
             selector: None,

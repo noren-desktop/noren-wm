@@ -918,11 +918,11 @@ mod tests {
     #[test]
     fn parses_overview_size_key_and_colors() {
         let (cfg, w) = Config::parse(
-            "overview_size = 55\noverview_key = z\noverview_color_selected = #FF0000\noverview_color_view = 00FF00\n",
+            "overview_size = 55\noverview_key = j\noverview_color_selected = #FF0000\noverview_color_view = 00FF00\n",
         );
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(cfg.overview_size, 55);
-        assert_eq!(cfg.overview_key, 0x5A);
+        assert_eq!(cfg.overview_key, 0x4A);
         assert_eq!(cfg.overview_colors.selected, 0x0000_00FF);
         assert_eq!(cfg.overview_colors.view, 0x0000_FF00);
         assert_eq!(cfg.overview_colors.active, OverviewColors::default().active);
@@ -974,7 +974,7 @@ mod tests {
         assert_eq!(Config::parse("cheatsheet_key = off").0.cheatsheet_key, 0);
         assert_eq!(parse_key("f13"), None);
         assert_eq!(parse_key("f"), Some(0x46)); // Letter F, not the F-key.
-        let (cfg, w) = Config::parse("overview_key = z\ncheatsheet_key = z\n");
+        let (cfg, w) = Config::parse("overview_key = j\ncheatsheet_key = j\n");
         assert_eq!(cfg.cheatsheet_key, 0); // bentrok: cheatsheet mengalah
         assert_eq!(w.len(), 1);
     }
@@ -1063,16 +1063,16 @@ mod tests {
 
     #[test]
     fn legacy_keys_still_set_the_default_chords() {
-        let (cfg, w) = Config::parse("overview_key = z\ncheatsheet_key = f1\n");
+        let (cfg, w) = Config::parse("overview_key = j\ncheatsheet_key = f1\n");
         assert!(w.is_empty(), "{w:?}");
-        assert_eq!(cfg.bindings.lookup(WIN, 0x5A), Some(crate::consts::HOTKEY_OVERVIEW));
+        assert_eq!(cfg.bindings.lookup(WIN, 0x4A), Some(crate::consts::HOTKEY_OVERVIEW));
         assert_eq!(cfg.bindings.lookup(WIN, 0x70), Some(crate::consts::HOTKEY_CHEATSHEET));
         assert_eq!(cfg.bindings.lookup(WIN | ALT, 0x20), Some(crate::consts::HOTKEY_PICK));
         assert_eq!(cfg.bindings.lookup(WIN, 0x09), None);
         // bind.* takes precedence over overview_key
-        let (cfg, _) = Config::parse("overview_key = z\nbind.overview = win+o\n");
+        let (cfg, _) = Config::parse("overview_key = j\nbind.overview = win+o\n");
         assert_eq!(cfg.bindings.lookup(WIN, 0x4F), Some(crate::consts::HOTKEY_OVERVIEW));
-        assert_eq!(cfg.bindings.lookup(WIN, 0x5A), None);
+        assert_eq!(cfg.bindings.lookup(WIN, 0x4A), None);
         // overview_key = off: overview has no key
         let (cfg, _) = Config::parse("overview_key = off\n");
         assert_eq!(cfg.bindings.lookup(WIN, 0x09), None);

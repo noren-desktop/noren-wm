@@ -28,8 +28,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::App;
-use crate::consts::{EVENT_DEBOUNCE_MS, SNAP_TICK_MS};
-use crate::hook::SNAP_OPEN;
+use crate::consts::{DIRS, EVENT_DEBOUNCE_MS, SNAP_TICK_MS};
+use crate::hook::{SNAP_MENU_OPEN, SNAP_OPEN};
 use crate::winutil::{bounds, ext_bounds, title, wid, Bounds};
 use crate::{config, pick_overlay, rules, safety, snap_menu, snap_slots, tray};
 
@@ -64,6 +64,13 @@ pub(crate) struct SnapAssist {
     members: Vec<WindowId>,
     /// Unfilled slots.
     slots: Vec<WindowId>,
+}
+
+/// Keyboard-driven Snap Layouts menu (`Win+Z`).
+pub(crate) struct SnapMenuKb {
+    target: WindowId,
+    menu: snap_menu::MenuLayout,
+    selected: (usize, usize),
 }
 
 impl App {
@@ -124,8 +131,9 @@ impl App {
         }
     }
 
-    /// Stop the drag and window-list session (pause, config reload, new drag).
+    /// Stop the drag, keyboard menu, and window-list session (pause, config reload, new drag).
     pub(crate) unsafe fn snap_reset(&mut self, apply: bool) {
+        self.snap_menu_kb_cancel();
         self.snap_stop_drag();
         if self.snap_assist.is_some() {
             self.snap_assist_end(apply);
@@ -492,6 +500,34 @@ impl App {
         }
     }
 
+    /// Move keyboard selection inside the active Snap Assist panel.
+    pub(crate) unsafe fn snap_assist_move(&mut self, dir_idx: usize) {
+        if self.snap_assist.is_none() {
+            return;
+        }
+        if let Some(&(_, dir)) = DIRS.get(dir_idx) {
+            snap_slots::move_selection(dir);
+        }
+    }
+
+    /// Switch empty-slot panel (or cycle cards if only one panel) in Snap Assist.
+    pub(crate) unsafe fn snap_assist_tab(&mut self, forward: bool) {
+        if self.snap_assist.is_none() {
+            return;
+        }
+        snap_slots::tab_selection(forward);
+    }
+
+    /// Pick the currently keyboard-selected card in Snap Assist.
+    pub(crate) unsafe fn snap_assist_accept(&mut self) {
+        if self.snap_assist.is_none() {
+            return;
+        }
+        if let Some((win, slot)) = snap_slots::current_selection() {
+            self.snap_assist_pick(win, slot);
+        }
+    }
+
     /// Called by sync(): end the session if focus moves to a window outside this
     /// preset (click another window, Alt+Tab).
     pub(crate) unsafe fn snap_assist_follow_focus(&mut self, fg: HWND) {
@@ -502,5 +538,142 @@ impl App {
             return; // Foreground is transitioning / owned by us / part of the preset.
         }
         self.snap_assist_end(true);
+    }
+
+    // --------------------------------------------------------- keyboard menu (`Win+Z`)
+
+    /// Toggle the keyboard-driven Snap Layouts menu for the focused window (tiled or floating).
+    pub(crate) unsafe fn toggle_snap_menu_kb(&mut self) {
+        if self.snap_kb.is_some() {
+            self.snap_menu_kb_cancel();
+            return;
+        }
+        if !self.cfg.snap_layouts_enabled
+            || self.cfg.snap_layouts.is_empty()
+            || self.overview.is_some()
+            || tray::PAUSED.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        if self.selector.is_some() {
+            self.selector_cancel();
+        }
+        if self.pick.is_some() {
+            self.pick_cancel();
+        }
+        if self.space_selected {
+            self.cancel_space_select();
+        }
+        self.snap_reset(false);
+        self.sync();
+
+        let target = self.snap_kb_target();
+        let Some(target) = target else {
+            return;
+        };
+        let work = self.effective_work_area();
+        let scale = GetDpiForSystem() as f32 / 96.0;
+        let menu = snap_menu::layout_menu(work, &self.cfg.snap_layouts, scale);
+        let Some(initial) = snap_menu::first_zone(&menu) else {
+            return;
+        };
+        let names: Vec<String> = self
+            .cfg
+            .snap_layouts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if i < 9 {
+                    format!("{}  {}", i + 1, p.name)
+                } else {
+                    p.name.clone()
+                }
+            })
+            .collect();
+        snap_menu::show(menu.clone(), names, self.cfg.overview_colors);
+        snap_menu::set_hover(Some(initial));
+        SNAP_MENU_OPEN.store(true, Ordering::Relaxed);
+        self.snap_kb = Some(SnapMenuKb {
+            target,
+            menu,
+            selected: initial,
+        });
+    }
+
+    unsafe fn snap_kb_target(&self) -> Option<WindowId> {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let fg_id = wid(fg);
+            if self.floating.contains_key(&fg_id) {
+                return Some(fg_id);
+            }
+            if self.ws.workspace_of(fg_id) == Some(self.ws.active())
+                && !self.hidden.contains(&fg_id)
+                && !self.parked.contains(&fg_id)
+            {
+                return Some(fg_id);
+            }
+        }
+        self.ws.cur().focused().filter(|id| {
+            self.map.contains_key(id) && !self.hidden.contains(id) && !self.parked.contains(id)
+        })
+    }
+
+    /// Move selection in the keyboard Snap Layouts menu with arrow keys.
+    pub(crate) unsafe fn snap_menu_kb_move(&mut self, dir_idx: usize) {
+        let Some(&(_, dir)) = DIRS.get(dir_idx) else {
+            return;
+        };
+        let Some(kb) = self.snap_kb.as_mut() else {
+            return;
+        };
+        let next = snap_menu::step_zone(&kb.menu, kb.selected, dir);
+        if next != kb.selected {
+            kb.selected = next;
+            snap_menu::set_hover(Some(next));
+        }
+    }
+
+    /// Cycle through all zones in the keyboard Snap Layouts menu (Tab / Shift+Tab).
+    pub(crate) unsafe fn snap_menu_kb_cycle(&mut self, forward: bool) {
+        let Some(kb) = self.snap_kb.as_mut() else {
+            return;
+        };
+        let next = snap_menu::cycle_zone(&kb.menu, kb.selected, forward);
+        if next != kb.selected {
+            kb.selected = next;
+            snap_menu::set_hover(Some(next));
+        }
+    }
+
+    /// Jump directly to preset `preset_idx` (`1..9`); pressing the same number cycles its zones.
+    pub(crate) unsafe fn snap_menu_kb_preset(&mut self, preset_idx: usize) {
+        let Some(kb) = self.snap_kb.as_mut() else {
+            return;
+        };
+        if let Some(next) = snap_menu::preset_zone(&kb.menu, kb.selected, preset_idx) {
+            if next != kb.selected {
+                kb.selected = next;
+                snap_menu::set_hover(Some(next));
+            }
+        }
+    }
+
+    /// Apply the currently highlighted zone and close the keyboard Snap Layouts menu.
+    pub(crate) unsafe fn snap_menu_kb_accept(&mut self) {
+        let Some(kb) = self.snap_kb.take() else {
+            return;
+        };
+        SNAP_MENU_OPEN.store(false, Ordering::Relaxed);
+        snap_menu::hide();
+        self.snap_apply(kb.target, kb.selected.0, kb.selected.1);
+    }
+
+    /// Close the keyboard Snap Layouts menu without applying any preset.
+    pub(crate) unsafe fn snap_menu_kb_cancel(&mut self) {
+        if self.snap_kb.take().is_some() {
+            SNAP_MENU_OPEN.store(false, Ordering::Relaxed);
+            snap_menu::hide();
+        }
     }
 }
