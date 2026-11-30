@@ -12,23 +12,22 @@ use std::time::Instant;
 
 use layout::Rect;
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    HFONT, PAINTSTRUCT,
+    PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::OverviewColors;
-use crate::theme::{self, Canvas, Palette};
+use crate::theme::{self, D2DCanvas, Palette};
 use crate::winutil::animations_enabled;
 
 /// How long the panel remains fully visible (ms).
 const SHOW_MS: u32 = 900;
 const FADE_IN_MS: f32 = 140.0;
 const FADE_OUT_MS: f32 = 180.0;
-const MAX_ALPHA: u8 = 244;
 const SLIDE_IN_PX: i32 = 12;
 const SLIDE_OUT_PX: i32 = 8;
 
@@ -61,12 +60,10 @@ struct OsdState {
     show_dots: bool,
     phase: Phase,
     anim_start: Instant,
-    start_alpha: u8,
     target_rect: Rect,
 }
 
 static OSD_HWND: AtomicIsize = AtomicIsize::new(0);
-static FONT: AtomicIsize = AtomicIsize::new(0);
 /// Last announced workspace; the panel appears only when it changes.
 static LAST: AtomicUsize = AtomicUsize::new(0);
 static STATE: Mutex<Option<OsdState>> = Mutex::new(None);
@@ -79,7 +76,7 @@ pub fn panel_width(total: usize) -> i32 {
 
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
+    let _ = BeginPaint(hwnd, &mut ps);
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
 
@@ -89,73 +86,74 @@ unsafe fn paint(hwnd: HWND) {
         .and_then(|g| g.as_ref().map(|s| (s.active, s.total, s.colors, s.show_dots)));
     if let Some((active, total, colors, show_dots)) = snapshot {
         let pal = Palette::resolve(colors);
-        let mut canvas = Canvas::new(hdc, client);
-        canvas.fill_rect(client, pal.surface, 255);
+        if let Some(mut canvas) = D2DCanvas::begin(hwnd, client) {
+            canvas.clear_backdrop(pal.surface, colors);
 
-        let font = HFONT(FONT.load(Ordering::Relaxed) as *mut _);
-        let label = format!("Workspace {}", active + 1);
-        let title_r = if show_dots {
-            RECT {
-                left: 20,
-                top: 16,
-                right: client.right - 20,
-                bottom: 52,
-            }
-        } else {
-            RECT {
-                left: 20,
-                top: 0,
-                right: client.right - 20,
-                bottom: client.bottom,
-            }
-        };
-        canvas.draw_text(
-            &label,
-            title_r,
-            font,
-            pal.text,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-
-        if show_dots {
-            // Windows 11-style page indicator: elongated pill for the active workspace, small dots for the rest.
-            let n = total as i32;
-            let row_w = if n > 0 {
-                PILL + (n - 1) * DOT + (n - 1) * PILL_GAP
+            let label = format!("Workspace {}", active + 1);
+            let title_r = if show_dots {
+                RECT {
+                    left: 20,
+                    top: 16,
+                    right: client.right - 20,
+                    bottom: 52,
+                }
             } else {
-                0
+                RECT {
+                    left: 20,
+                    top: 0,
+                    right: client.right - 20,
+                    bottom: client.bottom,
+                }
             };
-            let mut x = (client.right - row_w) / 2;
-            let cy = 70;
-            for i in 0..n {
-                if i as usize == active {
-                    let r = RECT {
-                        left: x,
-                        top: cy - DOT / 2,
-                        right: x + PILL,
-                        bottom: cy - DOT / 2 + DOT,
-                    };
-                    canvas.fill_round_rect(r, (DOT as f32) * 0.5, pal.accent, 255);
-                    x += PILL + PILL_GAP;
+            canvas.draw_text(
+                &label,
+                title_r,
+                19.0,
+                500,
+                pal.text,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            if show_dots {
+                // Windows 11-style page indicator: elongated pill for the active workspace, small dots for the rest.
+                let n = total as i32;
+                let row_w = if n > 0 {
+                    PILL + (n - 1) * DOT + (n - 1) * PILL_GAP
                 } else {
-                    let r = RECT {
-                        left: x,
-                        top: cy - DOT / 2,
-                        right: x + DOT,
-                        bottom: cy - DOT / 2 + DOT,
-                    };
-                    canvas.fill_ellipse(r, pal.stroke_strong, 210);
-                    x += DOT + PILL_GAP;
+                    0
+                };
+                let mut x = (client.right - row_w) / 2;
+                let cy = 70;
+                for i in 0..n {
+                    if i as usize == active {
+                        let r = RECT {
+                            left: x,
+                            top: cy - DOT / 2,
+                            right: x + PILL,
+                            bottom: cy - DOT / 2 + DOT,
+                        };
+                        canvas.fill_round_rect(r, (DOT as f32) * 0.5, pal.accent, 255);
+                        x += PILL + PILL_GAP;
+                    } else {
+                        let r = RECT {
+                            left: x,
+                            top: cy - DOT / 2,
+                            right: x + DOT,
+                            bottom: cy - DOT / 2 + DOT,
+                        };
+                        canvas.fill_ellipse(r, pal.stroke_strong, 210);
+                        x += DOT + PILL_GAP;
+                    }
                 }
             }
+            canvas.present();
         }
-        canvas.present();
     }
     let _ = EndPaint(hwnd, &ps);
 }
 
 unsafe fn tick_anim(hwnd: HWND) {
-    let mut action: Option<(u8, i32, i32, i32, i32, bool, bool)> = None;
+    let mut action: Option<(i32, i32, i32, i32, bool, bool)> = None;
     if let Ok(mut g) = STATE.lock() {
         if let Some(st) = g.as_mut() {
             let elapsed = st.anim_start.elapsed().as_secs_f32() * 1000.0;
@@ -164,26 +162,22 @@ unsafe fn tick_anim(hwnd: HWND) {
                 Phase::Entering => {
                     let t = (elapsed / FADE_IN_MS).min(1.0);
                     let e = theme::ease_fluent_out(t);
-                    let alpha = (st.start_alpha as f32
-                        + (MAX_ALPHA as f32 - st.start_alpha as f32) * e)
-                        .round() as u8;
                     let y = tr.y + ((SLIDE_IN_PX as f32) * (1.0 - e)).round() as i32;
                     let done = t >= 1.0;
                     if done {
                         st.phase = Phase::Holding;
                     }
-                    action = Some((alpha, tr.x, y, tr.w, tr.h, done, false));
+                    action = Some((tr.x, y, tr.w, tr.h, done, false));
                 }
                 Phase::Exiting => {
                     let t = (elapsed / FADE_OUT_MS).min(1.0);
                     let e = theme::ease_fluent_in(t);
-                    let alpha = ((MAX_ALPHA as f32) * (1.0 - e)).round() as u8;
                     let y = tr.y + ((SLIDE_OUT_PX as f32) * e).round() as i32;
                     let done = t >= 1.0;
                     if done {
                         st.phase = Phase::Hidden;
                     }
-                    action = Some((alpha, tr.x, y, tr.w, tr.h, done, done));
+                    action = Some((tr.x, y, tr.w, tr.h, done, done));
                 }
                 _ => {
                     let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
@@ -191,8 +185,7 @@ unsafe fn tick_anim(hwnd: HWND) {
             }
         }
     }
-    if let Some((alpha, x, y, w, h, stop_anim, hide_win)) = action {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    if let Some((x, y, w, h, stop_anim, hide_win)) = action {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -265,7 +258,7 @@ pub unsafe fn init() -> bool {
         return false;
     }
     let Ok(hwnd) = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         class,
         w!("noren-wm workspace"),
         WS_POPUP,
@@ -284,7 +277,6 @@ pub unsafe fn init() -> bool {
 
     let pal = Palette::resolve(OverviewColors::default());
     theme::apply_flyout_chrome(hwnd, &pal);
-    FONT.store(theme::create_font(-20, 400).0 as isize, Ordering::Relaxed);
     true
 }
 
@@ -327,7 +319,7 @@ pub unsafe fn notify(
     theme::apply_flyout_chrome(h, &pal);
 
     let anim = animations_enabled();
-    let (init_alpha, init_y, start_anim) = if let Ok(mut g) = STATE.lock() {
+    let (init_y, start_anim) = if let Ok(mut g) = STATE.lock() {
         let already_visible = g
             .as_ref()
             .map_or(false, |s| s.phase == Phase::Holding || s.phase == Phase::Entering);
@@ -336,11 +328,6 @@ pub unsafe fn notify(
         } else {
             Phase::Entering
         };
-        let start_alpha = if already_visible || !anim {
-            MAX_ALPHA
-        } else {
-            0
-        };
         *g = Some(OsdState {
             active,
             total,
@@ -348,7 +335,6 @@ pub unsafe fn notify(
             show_dots,
             phase,
             anim_start: Instant::now(),
-            start_alpha,
             target_rect: target,
         });
         let sy = if phase == Phase::Entering {
@@ -356,12 +342,11 @@ pub unsafe fn notify(
         } else {
             y
         };
-        (start_alpha, sy, phase == Phase::Entering)
+        (sy, phase == Phase::Entering)
     } else {
-        (MAX_ALPHA, y, false)
+        (y, false)
     };
 
-    let _ = SetLayeredWindowAttributes(h, COLORREF(0), init_alpha, LWA_ALPHA);
     let _ = SetWindowPos(
         h,
         Some(HWND_TOPMOST),

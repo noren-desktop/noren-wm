@@ -7,7 +7,7 @@
 //! - Never takes focus (`WS_EX_NOACTIVATE`); original window stays untouched until committed.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use layout::Rect;
@@ -20,14 +20,14 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HFONT, PAINTSTRUCT,
+    DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::OverviewColors;
 use crate::consts::{WM_SEL_CANCEL, WM_SEL_COMMIT};
-use crate::theme::{self, Canvas, Palette};
+use crate::theme::{self, D2DCanvas, Palette};
 
 #[derive(Debug, Clone)]
 pub struct SelectorCard {
@@ -63,24 +63,6 @@ static STATE: Mutex<State> = Mutex::new(State {
 });
 
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
-static FONT_TITLE: AtomicIsize = AtomicIsize::new(0);
-static FONT_SUB: AtomicIsize = AtomicIsize::new(0);
-
-unsafe fn ensure_fonts() -> (HFONT, HFONT) {
-    let mut ft = FONT_TITLE.load(Ordering::Relaxed);
-    if ft == 0 {
-        let f = theme::create_font(-16, 600);
-        FONT_TITLE.store(f.0 as isize, Ordering::Relaxed);
-        ft = f.0 as isize;
-    }
-    let mut fs = FONT_SUB.load(Ordering::Relaxed);
-    if fs == 0 {
-        let f = theme::create_font(-13, 400);
-        FONT_SUB.store(f.0 as isize, Ordering::Relaxed);
-        fs = f.0 as isize;
-    }
-    (HFONT(ft as *mut c_void), HFONT(fs as *mut c_void))
-}
 
 /// Compute front card, header, thumbnail, and hint rects inside `(w, h)`.
 fn card_geometry(w: i32, h: i32) -> (RECT, RECT, RECT, RECT) {
@@ -160,7 +142,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let _ = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
@@ -171,114 +153,118 @@ unsafe extern "system" fn wnd_proc(
             };
 
             let pal = Palette::resolve(colors);
-            let (font_title, font_sub) = ensure_fonts();
-            let mut canvas = Canvas::new(hdc, rc);
+            if let Some(mut canvas) = D2DCanvas::begin(hwnd, rc) {
+                canvas.clear_backdrop(pal.surface, colors);
 
-            canvas.fill_rect(rc, pal.surface, 255);
+                let (front, header, thumb_area, hint) = card_geometry(w, h);
 
-            let (front, header, thumb_area, hint) = card_geometry(w, h);
+                // Draw up to 2 stacked card silhouettes behind the front card.
+                let stack_count = total.saturating_sub(1).min(2);
+                let back2_fill = theme::mix(pal.surface, pal.card, 40);
+                let back1_fill = theme::mix(pal.surface, pal.card, 70);
+                if stack_count >= 2 {
+                    let back2 = RECT {
+                        left: front.left + 22,
+                        top: (front.top - 16).max(4),
+                        right: front.right - 22,
+                        bottom: front.bottom - 12,
+                    };
+                    canvas.fill_round_rect(back2, 12.0, back2_fill, 170);
+                    canvas.stroke_round_rect(back2, 12.0, pal.stroke, 150, 1.0);
+                }
+                if stack_count >= 1 {
+                    let back1 = RECT {
+                        left: front.left + 11,
+                        top: (front.top - 8).max(4),
+                        right: front.right - 11,
+                        bottom: front.bottom - 6,
+                    };
+                    canvas.fill_round_rect(back1, 12.0, back1_fill, 200);
+                    canvas.stroke_round_rect(back1, 12.0, pal.stroke, 200, 1.0);
+                }
 
-            // Draw up to 2 stacked card silhouettes behind the front card.
-            let stack_count = total.saturating_sub(1).min(2);
-            let back2_fill = theme::mix(pal.surface, pal.card, 40);
-            let back1_fill = theme::mix(pal.surface, pal.card, 70);
-            if stack_count >= 2 {
-                let back2 = RECT {
-                    left: front.left + 22,
-                    top: (front.top - 16).max(4),
-                    right: front.right - 22,
-                    bottom: front.bottom - 12,
-                };
-                canvas.fill_round_rect(back2, 12.0, back2_fill, 255);
-                canvas.stroke_round_rect(back2, 12.0, pal.stroke, 150, 1.0);
-            }
-            if stack_count >= 1 {
-                let back1 = RECT {
-                    left: front.left + 11,
-                    top: (front.top - 8).max(4),
-                    right: front.right - 11,
-                    bottom: front.bottom - 6,
-                };
-                canvas.fill_round_rect(back1, 12.0, back1_fill, 255);
-                canvas.stroke_round_rect(back1, 12.0, pal.stroke, 200, 1.0);
-            }
+                // Front elevated card.
+                canvas.fill_round_rect(front, 12.0, pal.card, 235);
+                canvas.stroke_round_rect(front, 12.0, pal.accent, 255, 2.0);
 
-            // Front elevated card.
-            canvas.fill_round_rect(front, 12.0, pal.card, 255);
-            canvas.stroke_round_rect(front, 12.0, pal.accent, 255, 2.0);
-
-            if let Some(c) = card {
-                let display = if c.minimized {
-                    format!("{}  [Minimized]", c.label)
-                } else {
-                    c.label
-                };
-                let title_rc = RECT {
-                    left: header.left,
-                    top: header.top,
-                    right: (header.right - 76).max(header.left + 40),
-                    bottom: header.bottom,
-                };
-                canvas.draw_text(
-                    &display,
-                    title_rc,
-                    font_title,
-                    pal.text,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-
-                // Counter pill (e.g. "2 / 7")
-                let counter_rc = RECT {
-                    left: (header.right - 68).max(header.left),
-                    top: header.top + 4,
-                    right: header.right,
-                    bottom: header.bottom - 4,
-                };
-                let pill_fill = theme::mix(pal.card, pal.accent, 25);
-                canvas.fill_round_rect(counter_rc, 8.0, pill_fill, 255);
-                canvas.stroke_round_rect(counter_rc, 8.0, pal.accent, 180, 1.0);
-                let counter_txt = format!("{} / {}", index + 1, total);
-                canvas.draw_text(
-                    &counter_txt,
-                    counter_rc,
-                    font_sub,
-                    pal.text,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-
-                if c.minimized {
+                if let Some(c) = card {
+                    let display = if c.minimized {
+                        format!("{}  [Minimized]", c.label)
+                    } else {
+                        c.label
+                    };
+                    let title_rc = RECT {
+                        left: header.left,
+                        top: header.top,
+                        right: (header.right - 76).max(header.left + 40),
+                        bottom: header.bottom,
+                    };
                     canvas.draw_text(
-                        "Minimized window — press Enter to restore into this slot",
-                        thumb_area,
-                        font_sub,
+                        &display,
+                        title_rc,
+                        15.0,
+                        600,
+                        pal.text,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    // Counter pill (e.g. "2 / 7")
+                    let counter_rc = RECT {
+                        left: (header.right - 68).max(header.left),
+                        top: header.top + 4,
+                        right: header.right,
+                        bottom: header.bottom - 4,
+                    };
+                    let pill_fill = theme::mix(pal.card, pal.accent, 25);
+                    canvas.fill_round_rect(counter_rc, 8.0, pill_fill, 240);
+                    canvas.stroke_round_rect(counter_rc, 8.0, pal.accent, 180, 1.0);
+                    let counter_txt = format!("{} / {}", index + 1, total);
+                    canvas.draw_text(
+                        &counter_txt,
+                        counter_rc,
+                        12.5,
+                        500,
+                        pal.text,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+
+                    if c.minimized {
+                        canvas.draw_text(
+                            "Minimized window — press Enter to restore into this slot",
+                            thumb_area,
+                            13.0,
+                            400,
+                            pal.text_muted,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                    }
+                } else {
+                    canvas.draw_text(
+                        "No other windows in this workspace",
+                        front,
+                        15.0,
+                        600,
                         pal.text_muted,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
                 }
-            } else {
+
+                let hint_text = if fill_mode {
+                    "Fill empty slot   ·   Tab / Arrows cycle   ·   Enter or release Win/Alt   ·   Esc cancel"
+                } else {
+                    "Tab / Arrows cycle   ·   Enter or release Win/Alt to place   ·   Esc cancel"
+                };
                 canvas.draw_text(
-                    "No other windows in this workspace",
-                    front,
-                    font_title,
+                    hint_text,
+                    hint,
+                    12.5,
+                    400,
                     pal.text_muted,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
+
+                canvas.present();
             }
-
-            let hint_text = if fill_mode {
-                "Fill empty slot   ·   Tab / Arrows cycle   ·   Enter or release Win/Alt   ·   Esc cancel"
-            } else {
-                "Tab / Arrows cycle   ·   Enter or release Win/Alt to place   ·   Esc cancel"
-            };
-            canvas.draw_text(
-                hint_text,
-                hint,
-                font_sub,
-                pal.text_muted,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-
-            canvas.present();
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }

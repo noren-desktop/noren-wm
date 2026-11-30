@@ -23,14 +23,14 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HFONT, PAINTSTRUCT,
+    DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::OverviewColors;
 use crate::consts::{WM_SNAP_CANCEL, WM_SNAP_PICK};
-use crate::theme::{self, Canvas, Palette};
+use crate::theme::{self, D2DCanvas, Palette};
 use crate::winutil::animations_enabled;
 
 /// Number of prepared panels = the largest zone count in any preset.
@@ -90,7 +90,7 @@ static COLORS: Mutex<OverviewColors> = Mutex::new(OverviewColors {
     background: 0,
     box_fill: 0,
 });
-static FONT: AtomicIsize = AtomicIsize::new(0);
+static FONT_PX: AtomicIsize = AtomicIsize::new(14);
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
 
 /// Arrange `n` cards in a `w` x `h` panel (panel-relative coordinates): choose the
@@ -273,7 +273,7 @@ unsafe fn post(msg: u32, wparam: usize, lparam: isize) {
 
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
+    let _ = BeginPaint(hwnd, &mut ps);
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
     let colors = COLORS.lock().map(|c| *c).unwrap_or_default();
@@ -282,66 +282,69 @@ unsafe fn paint(hwnd: HWND) {
         let multi = g.len() > 1;
         if let Some(p) = g.iter().find(|p| p.hwnd == hwnd.0 as isize) {
             let pal = Palette::resolve(colors);
-            let mut canvas = Canvas::new(hdc, client);
-            canvas.fill_rect(client, pal.surface, 255);
-            if multi && p.selected.is_some() {
-                let inset = RECT {
-                    left: client.left + 2,
-                    top: client.top + 2,
-                    right: client.right - 2,
-                    bottom: client.bottom - 2,
-                };
-                canvas.stroke_round_rect(inset, 10.0, pal.accent, 200, 2.0);
-            }
-            let font = HFONT(FONT.load(Ordering::Relaxed) as *mut _);
+            if let Some(mut canvas) = D2DCanvas::begin(hwnd, client) {
+                canvas.clear_backdrop(pal.surface, colors);
+                if multi && p.selected.is_some() {
+                    let inset = RECT {
+                        left: client.left + 2,
+                        top: client.top + 2,
+                        right: client.right - 2,
+                        bottom: client.bottom - 2,
+                    };
+                    canvas.stroke_round_rect(inset, 10.0, pal.accent, 210, 2.0);
+                }
+                let font_px = FONT_PX.load(Ordering::Relaxed).max(10) as f32;
 
-            for (i, c) in p.cards.iter().enumerate() {
-                let hot = p.hover == Some(i) || p.selected == Some(i);
-                let fill = if hot {
-                    theme::mix(pal.card_hover, pal.accent, 12)
-                } else {
-                    pal.card
-                };
-                canvas.fill_round_rect(c.rect, 8.0, fill, 255);
-                if hot {
-                    canvas.stroke_round_rect(c.rect, 8.0, pal.accent, 255, 2.0);
-                } else {
-                    canvas.stroke_round_rect(c.rect, 8.0, pal.stroke, 255, 1.0);
-                }
-                match c.band {
-                    Some(band) => {
-                        let r = RECT {
-                            left: band.left + 8,
-                            top: band.top,
-                            right: band.right - 8,
-                            bottom: band.bottom,
-                        };
-                        canvas.draw_text(
-                            &c.label,
-                            r,
-                            font,
-                            pal.text,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                        );
+                for (i, c) in p.cards.iter().enumerate() {
+                    let hot = p.hover == Some(i) || p.selected == Some(i);
+                    let fill = if hot {
+                        theme::mix(pal.card_hover, pal.accent, 12)
+                    } else {
+                        pal.card
+                    };
+                    canvas.fill_round_rect(c.rect, 8.0, fill, 225);
+                    if hot {
+                        canvas.stroke_round_rect(c.rect, 8.0, pal.accent, 255, 2.0);
+                    } else {
+                        canvas.stroke_round_rect(c.rect, 8.0, pal.stroke, 220, 1.0);
                     }
-                    None => {
-                        let r = RECT {
-                            left: c.rect.left + 10,
-                            top: c.rect.top,
-                            right: c.rect.right - 10,
-                            bottom: c.rect.bottom,
-                        };
-                        canvas.draw_text(
-                            &c.label,
-                            r,
-                            font,
-                            pal.text,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                        );
+                    match c.band {
+                        Some(band) => {
+                            let r = RECT {
+                                left: band.left + 8,
+                                top: band.top,
+                                right: band.right - 8,
+                                bottom: band.bottom,
+                            };
+                            canvas.draw_text(
+                                &c.label,
+                                r,
+                                font_px,
+                                400,
+                                pal.text,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            );
+                        }
+                        None => {
+                            let r = RECT {
+                                left: c.rect.left + 10,
+                                top: c.rect.top,
+                                right: c.rect.right - 10,
+                                bottom: c.rect.bottom,
+                            };
+                            canvas.draw_text(
+                                &c.label,
+                                r,
+                                font_px,
+                                400,
+                                pal.text,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            );
+                        }
                     }
                 }
+                canvas.present();
             }
-            canvas.present();
         }
     }
     let _ = EndPaint(hwnd, &ps);
@@ -484,8 +487,7 @@ pub unsafe fn init(main_thread: u32, scale: f32) -> bool {
     if let Ok(mut g) = HANDLES.lock() {
         *g = handles;
     }
-    let fh = -((14.0 * scale).round() as i32);
-    FONT.store(theme::create_font(fh, 400).0 as isize, Ordering::Relaxed);
+    FONT_PX.store((14.0 * scale).round().max(10.0) as isize, Ordering::Relaxed);
     true
 }
 

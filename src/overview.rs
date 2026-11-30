@@ -23,9 +23,8 @@ use windows::Win32::Graphics::Dwm::{
     DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DrawTextW, EndPaint, InvalidateRect, SelectObject, DT_CALCRECT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, HGDIOBJ,
-    PAINTSTRUCT,
+    BeginPaint, EndPaint, InvalidateRect, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,7 +34,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{MinimapSide, OverviewColors};
-use crate::theme::{self, Canvas, Palette};
+use crate::theme::{self, D2DCanvas, Palette};
 use crate::winutil::animations_enabled;
 
 /// wParam = 0 left, 1 right, 2 up, 3 down.
@@ -793,10 +792,6 @@ struct ThumbEntry {
 static ENTER_ANIM: Mutex<Option<EnterAnim>> = Mutex::new(None);
 static THUMBS: Mutex<Vec<ThumbEntry>> = Mutex::new(Vec::new());
 static OV_HWND: AtomicIsize = AtomicIsize::new(0);
-static FONT: AtomicIsize = AtomicIsize::new(0);
-static FONT_BOLD: AtomicIsize = AtomicIsize::new(0);
-static FONT_CAPTION: AtomicIsize = AtomicIsize::new(0);
-static FONT_MINI: AtomicIsize = AtomicIsize::new(0);
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
 static VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Stage zoom factor (f32 stored as u32 bits; 1.0 = default).
@@ -1515,7 +1510,7 @@ unsafe fn tick_enter_anim(hwnd: HWND) {
 
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
+    let _ = BeginPaint(hwnd, &mut ps);
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
 
@@ -1524,76 +1519,97 @@ unsafe fn paint(hwnd: HWND) {
             .as_ref()
             .map_or_else(OverviewColors::default, |d| d.colors);
         let pal = Palette::resolve(colors);
-        let mut canvas = Canvas::new(hdc, client);
-        canvas.fill_rect(client, pal.surface, 255);
+        if let Some(mut canvas) = D2DCanvas::begin(hwnd, client) {
+            canvas.clear_backdrop(pal.surface, colors);
 
-        let kb_slot = KB_PICK
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().and_then(|p| p.slots.get(p.idx).copied()));
-        let drop_slot = DRAG
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().filter(|d| d.active).and_then(|d| d.slot))
-            .or(kb_slot);
+            let kb_slot = KB_PICK
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|p| p.slots.get(p.idx).copied()));
+            let drop_slot = DRAG
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().filter(|d| d.active).and_then(|d| d.slot))
+                .or(kb_slot);
 
-        let font = HFONT(FONT.load(Ordering::Relaxed) as *mut _);
-        let font_bold = HFONT(FONT_BOLD.load(Ordering::Relaxed) as *mut _);
-        let font_cap = HFONT(FONT_CAPTION.load(Ordering::Relaxed) as *mut _);
-        let font_mini = HFONT(FONT_MINI.load(Ordering::Relaxed) as *mut _);
+            if let Some(d) = guard.as_ref() {
+                // 1. Upper stage (clip exactly at the `d.stage` boundary for smooth scrolling).
+                canvas.set_clip(d.stage);
 
-        if let Some(d) = guard.as_ref() {
-            // 1. Upper stage (clip exactly at the `d.stage` boundary for smooth scrolling).
-            canvas.set_clip(d.stage);
-
-            for it in &d.items {
-                let r = shift_y(it.rect, -d.scroll_y);
-                if r.bottom < d.stage.top || r.top > d.stage.bottom {
-                    continue;
-                }
-                let selected = it.id == d.selected;
-                let card_fill = if selected {
-                    theme::mix(pal.card_hover, pal.selected, 10)
-                } else {
-                    pal.card
-                };
-                canvas.fill_round_rect(r, 8.0, card_fill, 255);
-                if selected {
-                    canvas.stroke_round_rect(r, 8.0, pal.selected, 255, 1.75);
-                } else {
-                    canvas.stroke_round_rect(r, 8.0, pal.stroke, 190, 1.0);
-                }
-
-                if !it.title.is_empty() || it.icon != 0 {
-                    let inner = RECT {
-                        left: r.left + 6,
-                        top: r.top + 6,
-                        right: (r.right - 6).max(r.left + 7),
-                        bottom: (r.bottom - 6).max(r.top + 7),
+                for it in &d.items {
+                    let r = shift_y(it.rect, -d.scroll_y);
+                    if r.bottom < d.stage.top || r.top > d.stage.bottom {
+                        continue;
+                    }
+                    let selected = it.id == d.selected;
+                    let card_fill = if selected {
+                        theme::mix(pal.card_hover, pal.selected, 10)
+                    } else {
+                        pal.card
                     };
-                    match it.label_band {
-                        Some(band) => {
-                            let b = shift_y(band, -d.scroll_y);
-                            let bw = b.right - b.left;
-                            let bh = b.bottom - b.top;
-                            if it.icon != 0 {
-                                let isz = (bh - 8).clamp(12, 16);
-                                let text_w = measure_text_w(canvas.hdc(), font, &it.title);
-                                if !it.title.is_empty() && bw >= isz + 36 {
-                                    let ix = b.left + 10;
-                                    let iy = b.top + (bh - isz) / 2;
-                                    draw_icon(canvas.hdc(), it.icon, ix, iy, isz);
+                    canvas.fill_round_rect(r, 8.0, card_fill, 230);
+                    if selected {
+                        canvas.stroke_round_rect(r, 8.0, pal.selected, 255, 1.75);
+                    } else {
+                        canvas.stroke_round_rect(r, 8.0, pal.stroke, 190, 1.0);
+                    }
+
+                    if !it.title.is_empty() || it.icon != 0 {
+                        let inner = RECT {
+                            left: r.left + 6,
+                            top: r.top + 6,
+                            right: (r.right - 6).max(r.left + 7),
+                            bottom: (r.bottom - 6).max(r.top + 7),
+                        };
+                        match it.label_band {
+                            Some(band) => {
+                                let b = shift_y(band, -d.scroll_y);
+                                let bw = b.right - b.left;
+                                let bh = b.bottom - b.top;
+                                if it.icon != 0 {
+                                    let isz = (bh - 8).clamp(12, 16);
+                                    if !it.title.is_empty() && bw >= isz + 36 {
+                                        let ix = b.left + 10;
+                                        let iy = b.top + (bh - isz) / 2;
+                                        canvas.draw_hicon(it.icon, ix, iy, isz);
+                                        let tr = RECT {
+                                            left: ix + isz + 8,
+                                            top: b.top,
+                                            right: (b.right - 10).max(ix + isz + 9),
+                                            bottom: b.bottom,
+                                        };
+                                        canvas.draw_text(
+                                            &it.title,
+                                            tr,
+                                            15.0,
+                                            400,
+                                            pal.text,
+                                            DT_LEFT
+                                                | DT_VCENTER
+                                                | DT_SINGLELINE
+                                                | DT_END_ELLIPSIS
+                                                | DT_NOPREFIX,
+                                        );
+                                    } else {
+                                        canvas.draw_hicon(
+                                            it.icon,
+                                            b.left + (bw - isz) / 2,
+                                            b.top + (bh - isz) / 2,
+                                            isz,
+                                        );
+                                    }
+                                } else {
                                     let tr = RECT {
-                                        left: ix + isz + 8,
+                                        left: b.left + 10,
                                         top: b.top,
-                                        right: (b.right - 10).max(ix + isz + 9),
+                                        right: (b.right - 10).max(b.left + 11),
                                         bottom: b.bottom,
                                     };
-                                    let _ = text_w;
                                     canvas.draw_text(
                                         &it.title,
                                         tr,
-                                        font,
+                                        15.0,
+                                        400,
                                         pal.text,
                                         DT_LEFT
                                             | DT_VCENTER
@@ -1601,425 +1617,405 @@ unsafe fn paint(hwnd: HWND) {
                                             | DT_END_ELLIPSIS
                                             | DT_NOPREFIX,
                                     );
-                                } else {
-                                    draw_icon(
-                                        canvas.hdc(),
-                                        it.icon,
-                                        b.left + (bw - isz) / 2,
-                                        b.top + (bh - isz) / 2,
-                                        isz,
-                                    );
                                 }
-                            } else {
-                                let tr = RECT {
-                                    left: b.left + 10,
-                                    top: b.top,
-                                    right: (b.right - 10).max(b.left + 11),
-                                    bottom: b.bottom,
-                                };
-                                canvas.draw_text(
-                                    &it.title,
-                                    tr,
-                                    font,
-                                    pal.text,
-                                    DT_LEFT
-                                        | DT_VCENTER
-                                        | DT_SINGLELINE
-                                        | DT_END_ELLIPSIS
-                                        | DT_NOPREFIX,
-                                );
                             }
-                        }
-                        None => {
-                            let iw = inner.right - inner.left;
-                            let ih = inner.bottom - inner.top;
-                            if it.icon != 0 {
-                                let isz = (ih - 10).clamp(16, 24);
-                                let text_w = measure_text_w(canvas.hdc(), font, &it.title);
-                                let gap = 6;
-                                if !it.title.is_empty() && isz + gap + text_w <= iw - 12 {
-                                    let total = isz + gap + text_w;
-                                    let x0 = inner.left + (iw - total) / 2;
-                                    draw_icon(
-                                        canvas.hdc(),
-                                        it.icon,
-                                        x0,
-                                        inner.top + (ih - isz) / 2,
-                                        isz,
-                                    );
+                            None => {
+                                let iw = inner.right - inner.left;
+                                let ih = inner.bottom - inner.top;
+                                if it.icon != 0 {
+                                    let isz = (ih - 10).clamp(16, 24);
+                                    let text_w = canvas.measure_text_width(&it.title, 15.0, 400);
+                                    let gap = 6;
+                                    if !it.title.is_empty() && isz + gap + text_w <= iw - 12 {
+                                        let total = isz + gap + text_w;
+                                        let x0 = inner.left + (iw - total) / 2;
+                                        canvas.draw_hicon(
+                                            it.icon,
+                                            x0,
+                                            inner.top + (ih - isz) / 2,
+                                            isz,
+                                        );
+                                        let tr = RECT {
+                                            left: x0 + isz + gap,
+                                            top: inner.top,
+                                            right: (inner.right - 6).max(x0 + isz + gap + 1),
+                                            bottom: inner.bottom,
+                                        };
+                                        canvas.draw_text(
+                                            &it.title,
+                                            tr,
+                                            15.0,
+                                            400,
+                                            pal.text,
+                                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                        );
+                                    } else {
+                                        // Judul tidak muat tanpa terpotong -> tampilkan ikon saja di tengah.
+                                        let big = (iw.min(ih) - 12).clamp(16, 36);
+                                        canvas.draw_hicon(
+                                            it.icon,
+                                            inner.left + (iw - big) / 2,
+                                            inner.top + (ih - big) / 2,
+                                            big,
+                                        );
+                                    }
+                                } else {
                                     let tr = RECT {
-                                        left: x0 + isz + gap,
+                                        left: inner.left + 8,
                                         top: inner.top,
-                                        right: (inner.right - 6).max(x0 + isz + gap + 1),
+                                        right: (inner.right - 8).max(inner.left + 9),
                                         bottom: inner.bottom,
                                     };
                                     canvas.draw_text(
                                         &it.title,
                                         tr,
-                                        font,
+                                        15.0,
+                                        400,
                                         pal.text,
-                                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                                    );
-                                } else {
-                                    // Judul tidak muat tanpa terpotong -> tampilkan ikon saja di tengah.
-                                    let big = (iw.min(ih) - 12).clamp(16, 36);
-                                    draw_icon(
-                                        canvas.hdc(),
-                                        it.icon,
-                                        inner.left + (iw - big) / 2,
-                                        inner.top + (ih - big) / 2,
-                                        big,
+                                        DT_CENTER
+                                            | DT_VCENTER
+                                            | DT_SINGLELINE
+                                            | DT_END_ELLIPSIS
+                                            | DT_NOPREFIX,
                                     );
                                 }
-                            } else {
-                                let tr = RECT {
-                                    left: inner.left + 8,
-                                    top: inner.top,
-                                    right: (inner.right - 8).max(inner.left + 9),
-                                    bottom: inner.bottom,
-                                };
-                                canvas.draw_text(
-                                    &it.title,
-                                    tr,
-                                    font,
-                                    pal.text,
-                                    DT_CENTER
-                                        | DT_VCENTER
-                                        | DT_SINGLELINE
-                                        | DT_END_ELLIPSIS
-                                        | DT_NOPREFIX,
-                                );
                             }
                         }
                     }
                 }
-            }
 
-            // Subtle Space boundary frames + active Space (`view`) highlight.
-            for c in &d.columns {
-                for sf in &c.space_frames {
-                    let sr = shift_y(*sf, -d.scroll_y);
-                    canvas.stroke_round_rect(sr, 8.0, pal.stroke, 110, 1.0);
-                }
-                let v = shift_y(c.view, -d.scroll_y);
-                if d.items.is_empty() {
-                    canvas.fill_round_rect(v, 10.0, pal.layer, 180);
-                    let empty_drop = drop_slot.map_or(false, |sl| {
-                        sl.kind == SlotKind::Workspace && sl.number == c.number
-                    });
-                    canvas.stroke_round_rect(
-                        v,
-                        10.0,
-                        if empty_drop { pal.selected } else { pal.stroke },
-                        230,
-                        if empty_drop { 1.75 } else { 1.0 },
-                    );
-                    let msg = if empty_drop {
-                        "Drop window here"
+                // Subtle Space boundary frames + active Space (`view`) highlight.
+                for c in &d.columns {
+                    for sf in &c.space_frames {
+                        let sr = shift_y(*sf, -d.scroll_y);
+                        canvas.stroke_round_rect(sr, 8.0, pal.stroke, 110, 1.0);
+                    }
+                    let v = shift_y(c.view, -d.scroll_y);
+                    if d.items.is_empty() {
+                        canvas.fill_round_rect(v, 10.0, pal.layer, 170);
+                        let empty_drop = drop_slot.map_or(false, |sl| {
+                            sl.kind == SlotKind::Workspace && sl.number == c.number
+                        });
+                        canvas.stroke_round_rect(
+                            v,
+                            10.0,
+                            if empty_drop { pal.selected } else { pal.stroke },
+                            230,
+                            if empty_drop { 1.75 } else { 1.0 },
+                        );
+                        let msg = if empty_drop {
+                            "Drop window here"
+                        } else {
+                            "Empty workspace"
+                        };
+                        canvas.draw_text(
+                            msg,
+                            v,
+                            15.0,
+                            400,
+                            pal.text_muted,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
                     } else {
-                        "Empty workspace"
+                        canvas.stroke_round_rect(v, 8.0, pal.view, 190, 1.25);
+                    }
+                }
+
+                // Drop marker inside the stage.
+                if let Some(sl) = drop_slot {
+                    if sl.kind != SlotKind::Workspace {
+                        let m = shift_y(sl.mark, -d.scroll_y);
+                        match sl.kind {
+                            SlotKind::Beside(_) | SlotKind::Split(..) => {
+                                canvas.fill_round_rect(m, 8.0, pal.selected, 95);
+                                canvas.stroke_round_rect(m, 8.0, pal.selected, 255, 1.75);
+                            }
+                            SlotKind::Before(_) | SlotKind::After(_) => {
+                                canvas.fill_round_rect(m, 3.0, pal.selected, 255);
+                            }
+                            SlotKind::Workspace => {}
+                        }
+                    }
+                }
+
+                // Thin Windows 11-style scrollbar when the strip is taller than the stage.
+                if d.max_scroll > 0 {
+                    let stage_h = (d.stage.bottom - d.stage.top).max(1);
+                    let total_h = stage_h + d.max_scroll;
+                    let thumb_h = ((stage_h * stage_h) / total_h).clamp(28, stage_h);
+                    let track_h = (stage_h - thumb_h).max(1);
+                    let ty = d.stage.top + (d.scroll_y * track_h) / d.max_scroll;
+                    let bar = RECT {
+                        left: d.stage.right - 5,
+                        top: ty,
+                        right: d.stage.right - 1,
+                        bottom: ty + thumb_h,
                     };
+                    canvas.fill_round_rect(bar, 2.0, pal.stroke_strong, 200);
+                }
+
+                // Subtle zoom percentage badge (shown only when not at 100%).
+                let z = stage_zoom();
+                if (z - 1.0).abs() >= 0.01 {
+                    let badge = RECT {
+                        left: d.stage.left + 4,
+                        top: d.stage.top + 4,
+                        right: d.stage.left + 58,
+                        bottom: d.stage.top + 28,
+                    };
+                    canvas.fill_round_rect(badge, 6.0, pal.control, 235);
+                    canvas.stroke_round_rect(badge, 6.0, pal.stroke_strong, 200, 1.0);
                     canvas.draw_text(
-                        msg,
-                        v,
-                        font,
-                        pal.text_muted,
+                        &format!("{}%", (z * 100.0).round() as i32),
+                        badge,
+                        11.0,
+                        500,
+                        pal.text_secondary,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
-                } else {
-                    canvas.stroke_round_rect(v, 8.0, pal.view, 190, 1.25);
                 }
-            }
 
-            // Drop marker inside the stage.
-            if let Some(sl) = drop_slot {
-                if sl.kind != SlotKind::Workspace {
-                    let m = shift_y(sl.mark, -d.scroll_y);
-                    match sl.kind {
-                        SlotKind::Beside(_) | SlotKind::Split(..) => {
-                            canvas.fill_round_rect(m, 8.0, pal.selected, 95);
-                            canvas.stroke_round_rect(m, 8.0, pal.selected, 255, 1.75);
-                        }
-                        SlotKind::Before(_) | SlotKind::After(_) => {
-                            canvas.fill_round_rect(m, 3.0, pal.selected, 255);
-                        }
-                        SlotKind::Workspace => {}
+                canvas.reset_clip();
+
+                // 1b. Full 100% strip minimap on the right of the stage (map of all window positions).
+                if let Some(mm) = d.minimap.as_ref() {
+                    canvas.fill_round_rect(mm.rect, 10.0, pal.layer, 195);
+                    canvas.stroke_round_rect(mm.rect, 10.0, pal.stroke, 190, 1.0);
+
+                    // Transparent slider marking the area currently visible in the large stage.
+                    if d.max_scroll > 0 {
+                        let stage_h = (d.stage.bottom - d.stage.top).max(1) as f32;
+                        let total_h = stage_h + d.max_scroll as f32;
+                        let ms_h = (mm.strip_rect.bottom - mm.strip_rect.top).max(1) as f32;
+                        let sy0 = mm.strip_rect.top
+                            + ((d.scroll_y as f32 / total_h) * ms_h).round() as i32;
+                        let sh = ((stage_h / total_h) * ms_h).round().max(12.0) as i32;
+                        let slider = RECT {
+                            left: mm.strip_rect.left - 3,
+                            top: sy0.max(mm.strip_rect.top - 2),
+                            right: mm.strip_rect.right + 3,
+                            bottom: (sy0 + sh).min(mm.strip_rect.bottom + 2),
+                        };
+                        canvas.fill_round_rect(slider, 5.0, pal.text, if pal.dark { 22 } else { 18 });
                     }
-                }
-            }
 
-            // Thin Windows 11-style scrollbar when the strip is taller than the stage.
-            if d.max_scroll > 0 {
-                let stage_h = (d.stage.bottom - d.stage.top).max(1);
-                let total_h = stage_h + d.max_scroll;
-                let thumb_h = ((stage_h * stage_h) / total_h).clamp(28, stage_h);
-                let track_h = (stage_h - thumb_h).max(1);
-                let ty = d.stage.top + (d.scroll_y * track_h) / d.max_scroll;
-                let bar = RECT {
-                    left: d.stage.right - 5,
-                    top: ty,
-                    right: d.stage.right - 1,
-                    bottom: ty + thumb_h,
-                };
-                canvas.fill_round_rect(bar, 2.0, pal.stroke_strong, 200);
-            }
-
-            // Subtle zoom percentage badge (shown only when not at 100%).
-            let z = stage_zoom();
-            if (z - 1.0).abs() >= 0.01 {
-                let badge = RECT {
-                    left: d.stage.left + 4,
-                    top: d.stage.top + 4,
-                    right: d.stage.left + 58,
-                    bottom: d.stage.top + 28,
-                };
-                canvas.fill_round_rect(badge, 6.0, pal.control, 235);
-                canvas.stroke_round_rect(badge, 6.0, pal.stroke_strong, 200, 1.0);
-                canvas.draw_text(
-                    &format!("{}%", (z * 100.0).round() as i32),
-                    badge,
-                    font_mini,
-                    pal.text_secondary,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-            }
-
-            canvas.reset_clip();
-
-            // 1b. Full 100% strip minimap on the right of the stage (map of all window positions).
-            if let Some(mm) = d.minimap.as_ref() {
-                canvas.fill_round_rect(mm.rect, 10.0, pal.layer, 255);
-                canvas.stroke_round_rect(mm.rect, 10.0, pal.stroke, 190, 1.0);
-
-                // Transparent slider marking the area currently visible in the large stage.
-                if d.max_scroll > 0 {
-                    let stage_h = (d.stage.bottom - d.stage.top).max(1) as f32;
-                    let total_h = stage_h + d.max_scroll as f32;
-                    let ms_h = (mm.strip_rect.bottom - mm.strip_rect.top).max(1) as f32;
-                    let sy0 = mm.strip_rect.top
-                        + ((d.scroll_y as f32 / total_h) * ms_h).round() as i32;
-                    let sh = ((stage_h / total_h) * ms_h).round().max(12.0) as i32;
-                    let slider = RECT {
-                        left: mm.strip_rect.left - 3,
-                        top: sy0.max(mm.strip_rect.top - 2),
-                        right: mm.strip_rect.right + 3,
-                        bottom: (sy0 + sh).min(mm.strip_rect.bottom + 2),
-                    };
-                    canvas.fill_round_rect(slider, 5.0, pal.text, if pal.dark { 22 } else { 18 });
-                }
-
-                for sf in &mm.space_frames {
-                    canvas.stroke_round_rect(*sf, 4.0, pal.stroke, 95, 1.0);
-                }
-
-                for it in &mm.items {
-                    let sel = it.id == d.selected;
-                    let fill = if sel {
-                        theme::mix(pal.card_hover, pal.selected, 22)
-                    } else {
-                        pal.card
-                    };
-                    canvas.fill_round_rect(it.rect, 4.0, fill, 255);
-                    if sel {
-                        canvas.stroke_round_rect(it.rect, 4.0, pal.selected, 255, 1.4);
-                    } else {
-                        canvas.stroke_round_rect(it.rect, 4.0, pal.stroke, 175, 1.0);
+                    for sf in &mm.space_frames {
+                        canvas.stroke_round_rect(*sf, 4.0, pal.stroke, 95, 1.0);
                     }
-                    let ih = it.rect.bottom - it.rect.top;
-                    let iw = it.rect.right - it.rect.left;
-                    if it.icon != 0 && ih >= 14 && iw >= 16 {
-                        let isz = (ih - 6).clamp(12, 18).min((iw - 6).max(12));
-                        let text_w = measure_text_w(canvas.hdc(), font_mini, &it.title);
-                        let gap = 4;
-                        if !it.title.is_empty() && isz + gap + text_w <= iw - 8 {
-                            let total = isz + gap + text_w;
-                            let x0 = it.rect.left + (iw - total) / 2;
-                            draw_icon(
-                                canvas.hdc(),
-                                it.icon,
-                                x0,
-                                it.rect.top + (ih - isz) / 2,
-                                isz,
-                            );
+
+                    for it in &mm.items {
+                        let sel = it.id == d.selected;
+                        let fill = if sel {
+                            theme::mix(pal.card_hover, pal.selected, 22)
+                        } else {
+                            pal.card
+                        };
+                        canvas.fill_round_rect(it.rect, 4.0, fill, 235);
+                        if sel {
+                            canvas.stroke_round_rect(it.rect, 4.0, pal.selected, 255, 1.4);
+                        } else {
+                            canvas.stroke_round_rect(it.rect, 4.0, pal.stroke, 175, 1.0);
+                        }
+                        let ih = it.rect.bottom - it.rect.top;
+                        let iw = it.rect.right - it.rect.left;
+                        if it.icon != 0 && ih >= 14 && iw >= 16 {
+                            let isz = (ih - 6).clamp(12, 18).min((iw - 6).max(12));
+                            let text_w = canvas.measure_text_width(&it.title, 11.0, 500);
+                            let gap = 4;
+                            if !it.title.is_empty() && isz + gap + text_w <= iw - 8 {
+                                let total = isz + gap + text_w;
+                                let x0 = it.rect.left + (iw - total) / 2;
+                                canvas.draw_hicon(
+                                    it.icon,
+                                    x0,
+                                    it.rect.top + (ih - isz) / 2,
+                                    isz,
+                                );
+                                let tr = RECT {
+                                    left: x0 + isz + gap,
+                                    top: it.rect.top,
+                                    right: (it.rect.right - 4).max(x0 + isz + gap + 1),
+                                    bottom: it.rect.bottom,
+                                };
+                                canvas.draw_text(
+                                    &it.title,
+                                    tr,
+                                    11.0,
+                                    500,
+                                    if sel { pal.text } else { pal.text_secondary },
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                );
+                            } else {
+                                // Terlalu sempit untuk nama utuh -> tampilkan ikon saja di tengah.
+                                canvas.draw_hicon(
+                                    it.icon,
+                                    it.rect.left + (iw - isz) / 2,
+                                    it.rect.top + (ih - isz) / 2,
+                                    isz,
+                                );
+                            }
+                        } else if !it.title.is_empty() && ih >= 15 && iw >= 30 {
                             let tr = RECT {
-                                left: x0 + isz + gap,
+                                left: it.rect.left + 4,
                                 top: it.rect.top,
-                                right: (it.rect.right - 4).max(x0 + isz + gap + 1),
+                                right: it.rect.right - 4,
                                 bottom: it.rect.bottom,
                             };
                             canvas.draw_text(
                                 &it.title,
                                 tr,
-                                font_mini,
+                                11.0,
+                                500,
                                 if sel { pal.text } else { pal.text_secondary },
-                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                            );
-                        } else {
-                            // Terlalu sempit untuk nama utuh -> tampilkan ikon saja di tengah.
-                            draw_icon(
-                                canvas.hdc(),
-                                it.icon,
-                                it.rect.left + (iw - isz) / 2,
-                                it.rect.top + (ih - isz) / 2,
-                                isz,
+                                DT_CENTER
+                                    | DT_VCENTER
+                                    | DT_SINGLELINE
+                                    | DT_END_ELLIPSIS
+                                    | DT_NOPREFIX,
                             );
                         }
-                    } else if !it.title.is_empty() && ih >= 15 && iw >= 30 {
-                        let tr = RECT {
-                            left: it.rect.left + 4,
-                            top: it.rect.top,
-                            right: it.rect.right - 4,
-                            bottom: it.rect.bottom,
+                    }
+
+                    // `view` frame (active desktop screen area) over the minimap.
+                    canvas.stroke_round_rect(mm.view_rect, 4.0, pal.view, 190, 1.2);
+                }
+
+                // 2. Workspace card bar at the bottom (Windows 11 Task View style).
+                if d.multi {
+                    let sep = RECT {
+                        left: PAD,
+                        top: d.stage.bottom + 11,
+                        right: client.right - PAD,
+                        bottom: d.stage.bottom + 12,
+                    };
+                    canvas.fill_rect(sep, pal.divider, 200);
+
+                    for card in &d.dock {
+                        let drop_hi = drop_slot.map_or(false, |sl| {
+                            sl.kind == SlotKind::Workspace && sl.number == card.number
+                        });
+                        let fill = if drop_hi {
+                            theme::mix(pal.layer, pal.selected, 28)
+                        } else if card.current {
+                            pal.card_hover
+                        } else {
+                            pal.layer
+                        };
+                        canvas.fill_round_rect(card.rect, 8.0, fill, 215);
+                        if drop_hi || card.current {
+                            canvas.stroke_round_rect(card.rect, 8.0, pal.selected, 255, 1.5);
+                        } else {
+                            canvas.stroke_round_rect(card.rect, 8.0, pal.stroke, 190, 1.0);
+                        }
+
+                        // Wireframe window miniature inside the workspace card (empty = leave it plain).
+                        canvas.fill_round_rect(card.preview, 4.0, pal.surface, 160);
+                        for mr in &card.mini_items {
+                            canvas.fill_round_rect(
+                                *mr,
+                                2.0,
+                                if card.current {
+                                    theme::mix(pal.control, pal.accent, 22)
+                                } else {
+                                    pal.control
+                                },
+                                235,
+                            );
+                        }
+
+                        let label = format!("Workspace {}", card.number);
+                        let lr = RECT {
+                            left: card.rect.left + 8,
+                            top: card.rect.bottom - DOCK_LABEL_H - 3,
+                            right: card.rect.right - 8,
+                            bottom: card.rect.bottom - 3,
                         };
                         canvas.draw_text(
-                            &it.title,
-                            tr,
-                            font_mini,
-                            if sel { pal.text } else { pal.text_secondary },
-                            DT_CENTER
-                                | DT_VCENTER
-                                | DT_SINGLELINE
-                                | DT_END_ELLIPSIS
-                                | DT_NOPREFIX,
-                        );
-                    }
-                }
-
-                // `view` frame (active desktop screen area) over the minimap.
-                canvas.stroke_round_rect(mm.view_rect, 4.0, pal.view, 190, 1.2);
-            }
-
-            // 2. Workspace card bar at the bottom (Windows 11 Task View style).
-            if d.multi {
-                let sep = RECT {
-                    left: PAD,
-                    top: d.stage.bottom + 11,
-                    right: client.right - PAD,
-                    bottom: d.stage.bottom + 12,
-                };
-                canvas.fill_rect(sep, pal.divider, 200);
-
-                for card in &d.dock {
-                    let drop_hi = drop_slot.map_or(false, |sl| {
-                        sl.kind == SlotKind::Workspace && sl.number == card.number
-                    });
-                    let fill = if drop_hi {
-                        theme::mix(pal.layer, pal.selected, 28)
-                    } else if card.current {
-                        pal.card_hover
-                    } else {
-                        pal.layer
-                    };
-                    canvas.fill_round_rect(card.rect, 8.0, fill, 255);
-                    if drop_hi || card.current {
-                        canvas.stroke_round_rect(card.rect, 8.0, pal.selected, 255, 1.5);
-                    } else {
-                        canvas.stroke_round_rect(card.rect, 8.0, pal.stroke, 190, 1.0);
-                    }
-
-                    // Wireframe window miniature inside the workspace card (empty = leave it plain).
-                    canvas.fill_round_rect(card.preview, 4.0, pal.surface, 180);
-                    for mr in &card.mini_items {
-                        canvas.fill_round_rect(
-                            *mr,
-                            2.0,
+                            &label,
+                            lr,
+                            13.0,
+                            if card.current { 600 } else { 400 },
                             if card.current {
-                                theme::mix(pal.control, pal.accent, 22)
+                                pal.text
                             } else {
-                                pal.control
+                                pal.text_secondary
                             },
-                            255,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                         );
                     }
+                }
 
-                    let label = format!("Workspace {}", card.number);
-                    let lr = RECT {
-                        left: card.rect.left + 8,
-                        top: card.rect.bottom - DOCK_LABEL_H - 3,
-                        right: card.rect.right - 8,
-                        bottom: card.rect.bottom - 3,
+                // 2b. Floating / sticky window pills (only shown when any exist).
+                if !d.floating.is_empty() {
+                    let first = &d.floating[0].rect;
+                    let lbl_rect = RECT {
+                        left: (first.left - 72).max(PAD),
+                        top: first.top,
+                        right: first.left - 6,
+                        bottom: first.bottom,
                     };
                     canvas.draw_text(
-                        &label,
-                        lr,
-                        if card.current { font_bold } else { font_cap },
-                        if card.current {
-                            pal.text
+                        "Floating:",
+                        lbl_rect,
+                        13.0,
+                        400,
+                        pal.text_muted,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    for pill in &d.floating {
+                        canvas.fill_round_rect(pill.rect, 6.0, pal.layer, 210);
+                        if pill.sticky {
+                            canvas.stroke_round_rect(pill.rect, 6.0, pal.accent, 255, 1.25);
                         } else {
-                            pal.text_secondary
-                        },
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                    );
-                }
-            }
-
-            // 2b. Floating / sticky window pills (only shown when any exist).
-            if !d.floating.is_empty() {
-                let first = &d.floating[0].rect;
-                let lbl_rect = RECT {
-                    left: (first.left - 72).max(PAD),
-                    top: first.top,
-                    right: first.left - 6,
-                    bottom: first.bottom,
-                };
-                canvas.draw_text(
-                    "Floating:",
-                    lbl_rect,
-                    font_cap,
-                    pal.text_muted,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-                for pill in &d.floating {
-                    canvas.fill_round_rect(pill.rect, 6.0, pal.layer, 255);
-                    if pill.sticky {
-                        canvas.stroke_round_rect(pill.rect, 6.0, pal.accent, 255, 1.25);
-                    } else {
-                        canvas.stroke_round_rect(pill.rect, 6.0, pal.stroke, 190, 1.0);
+                            canvas.stroke_round_rect(pill.rect, 6.0, pal.stroke, 190, 1.0);
+                        }
+                        let text = if pill.sticky {
+                            format!("★ {}", pill.label)
+                        } else {
+                            pill.label.clone()
+                        };
+                        let tr = RECT {
+                            left: pill.rect.left + 8,
+                            top: pill.rect.top,
+                            right: (pill.rect.right - 8).max(pill.rect.left + 9),
+                            bottom: pill.rect.bottom,
+                        };
+                        canvas.draw_text(
+                            &text,
+                            tr,
+                            13.0,
+                            400,
+                            if pill.sticky { pal.text } else { pal.text_secondary },
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
                     }
-                    let text = if pill.sticky {
-                        format!("★ {}", pill.label)
+                }
+
+                // 3. Key hints at the very bottom (if enabled).
+                if d.hint {
+                    let hint_text = if kb_slot.is_some() {
+                        "←↑↓→ move marker  ·  Enter drop  ·  Esc cancel"
                     } else {
-                        pill.label.clone()
+                        "←↑↓→ select  ·  Space pick up  ·  Enter jump  ·  Esc cancel"
                     };
-                    let tr = RECT {
-                        left: pill.rect.left + 8,
-                        top: pill.rect.top,
-                        right: (pill.rect.right - 8).max(pill.rect.left + 9),
-                        bottom: pill.rect.bottom,
+                    let hr = RECT {
+                        left: client.left,
+                        top: client.bottom - HINT_H,
+                        right: client.right,
+                        bottom: client.bottom - 8,
                     };
                     canvas.draw_text(
-                        &text,
-                        tr,
-                        font_cap,
-                        if pill.sticky { pal.text } else { pal.text_secondary },
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        hint_text,
+                        hr,
+                        13.0,
+                        400,
+                        pal.text_muted,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
                 }
             }
-
-            // 3. Key hints at the very bottom (if enabled).
-            if d.hint {
-                let hint_text = if kb_slot.is_some() {
-                    "←↑↓→ move marker  ·  Enter drop  ·  Esc cancel"
-                } else {
-                    "←↑↓→ select  ·  Space pick up  ·  Enter jump  ·  Esc cancel"
-                };
-                let hr = RECT {
-                    left: client.left,
-                    top: client.bottom - HINT_H,
-                    right: client.right,
-                    bottom: client.bottom - 8,
-                };
-                canvas.draw_text(
-                    hint_text,
-                    hr,
-                    font_cap,
-                    pal.text_muted,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-            }
+            canvas.present();
         }
-        canvas.present();
     }
     let _ = EndPaint(hwnd, &ps);
 }
@@ -2561,11 +2557,6 @@ pub unsafe fn init(main_thread: u32) -> bool {
 
     let pal = Palette::resolve(OverviewColors::default());
     theme::apply_window_chrome(hwnd, &pal, false);
-
-    FONT.store(theme::create_font(-17, 400).0 as isize, Ordering::Relaxed);
-    FONT_BOLD.store(theme::create_font(-14, 600).0 as isize, Ordering::Relaxed);
-    FONT_CAPTION.store(theme::create_font(-14, 400).0 as isize, Ordering::Relaxed);
-    FONT_MINI.store(theme::create_font(-11, 500).0 as isize, Ordering::Relaxed);
     true
 }
 
@@ -2576,36 +2567,6 @@ pub fn available() -> bool {
 
 fn hwnd() -> HWND {
     HWND(OV_HWND.load(Ordering::Relaxed) as *mut _)
-}
-
-/// Ukur lebar teks satu baris (piksel) dengan font tertentu.
-unsafe fn measure_text_w(hdc: HDC, font: HFONT, text: &str) -> i32 {
-    if text.is_empty() {
-        return 0;
-    }
-    let old = SelectObject(hdc, HGDIOBJ(font.0));
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    let mut r = RECT::default();
-    DrawTextW(hdc, &mut wide, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, old);
-    (r.right - r.left).max(0)
-}
-
-unsafe fn draw_icon(hdc: HDC, icon: isize, x: i32, y: i32, size: i32) {
-    if icon == 0 || size <= 0 {
-        return;
-    }
-    let _ = DrawIconEx(
-        hdc,
-        x,
-        y,
-        HICON(icon as *mut c_void),
-        size,
-        size,
-        0,
-        None,
-        DI_NORMAL,
-    );
 }
 
 /// Show the panel in position and take keyboard focus.

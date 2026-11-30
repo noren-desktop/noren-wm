@@ -595,7 +595,7 @@ pub unsafe fn init() -> bool {
     };
     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), ALPHA, LWA_ALPHA);
     let pal = Palette::resolve(OverviewColors::default());
-    theme::apply_window_chrome(hwnd, &pal, false);
+    theme::apply_layered_chrome(hwnd, &pal, false);
     OVERLAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     true
 }
@@ -615,7 +615,7 @@ pub unsafe fn show(rect: Rect, color: u32, icon: isize) {
     } else {
         color
     };
-    theme::apply_window_chrome(hwnd, &pal, false);
+    theme::apply_layered_chrome(hwnd, &pal, false);
 
     let anim = animations_enabled();
     let (init_r, init_alpha, start_timer) = if let Ok(mut g) = DRAW_STATE.lock() {

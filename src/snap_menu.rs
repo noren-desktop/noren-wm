@@ -15,16 +15,16 @@ use std::time::Instant;
 
 use layout::{Dir, Rect, SnapPreset};
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, HFONT, PAINTSTRUCT,
+    DT_VCENTER, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::OverviewColors;
-use crate::theme::{self, Canvas, Palette};
+use crate::theme::{self, D2DCanvas, Palette};
 use crate::winutil::animations_enabled;
 
 /// Base size (pixels at 96 dpi); multiplied by the screen DPI scale.
@@ -264,7 +264,6 @@ const ANIM_TIMER_ID: usize = 1;
 const ANIM_TICK_MS: u32 = 16;
 const FADE_IN_MS: f32 = 150.0;
 const FADE_OUT_MS: f32 = 110.0;
-const MAX_ALPHA: u8 = 246;
 const SLIDE_PX: i32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -281,12 +280,11 @@ struct State {
     colors: OverviewColors,
     phase: Phase,
     anim_start: Instant,
-    start_alpha: u8,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static MENU_HWND: AtomicIsize = AtomicIsize::new(0);
-static FONT: AtomicIsize = AtomicIsize::new(0);
+static FONT_PX: AtomicIsize = AtomicIsize::new(13);
 
 fn local(r: Rect, origin: Rect) -> RECT {
     RECT {
@@ -299,67 +297,69 @@ fn local(r: Rect, origin: Rect) -> RECT {
 
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
+    let _ = BeginPaint(hwnd, &mut ps);
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
 
     if let Ok(g) = STATE.lock() {
         if let Some(st) = g.as_ref() {
             let pal = Palette::resolve(st.colors);
-            let mut canvas = Canvas::new(hdc, client);
-            canvas.fill_rect(client, pal.surface, 255);
-            let font = HFONT(FONT.load(Ordering::Relaxed) as *mut _);
+            if let Some(mut canvas) = D2DCanvas::begin(hwnd, client) {
+                canvas.clear_backdrop(pal.surface, st.colors);
+                let font_px = FONT_PX.load(Ordering::Relaxed).max(10) as f32;
 
-            let origin = st.layout.panel;
-            for (pi, t) in st.layout.thumbs.iter().enumerate() {
-                let r = local(t.rect, origin);
-                let hovered_group = st.hover.map_or(false, |(hp, _)| hp == pi);
-                canvas.fill_round_rect(
-                    r,
-                    8.0,
-                    if hovered_group { pal.card_hover } else { pal.layer },
-                    255,
-                );
-                canvas.stroke_round_rect(
-                    r,
-                    8.0,
-                    if hovered_group { pal.accent } else { pal.stroke },
-                    if hovered_group { 210 } else { 255 },
-                    if hovered_group { 1.5 } else { 1.0 },
-                );
+                let origin = st.layout.panel;
+                for (pi, t) in st.layout.thumbs.iter().enumerate() {
+                    let r = local(t.rect, origin);
+                    let hovered_group = st.hover.map_or(false, |(hp, _)| hp == pi);
+                    canvas.fill_round_rect(
+                        r,
+                        8.0,
+                        if hovered_group { pal.card_hover } else { pal.layer },
+                        if hovered_group { 235 } else { 190 },
+                    );
+                    canvas.stroke_round_rect(
+                        r,
+                        8.0,
+                        if hovered_group { pal.accent } else { pal.stroke },
+                        if hovered_group { 220 } else { 220 },
+                        if hovered_group { 1.5 } else { 1.0 },
+                    );
 
-                for (zi, z) in t.zones.iter().enumerate() {
-                    let zr = local(z.draw, origin);
-                    let on = st.hover == Some((pi, zi));
-                    if on {
-                        canvas.fill_round_rect(zr, 4.0, pal.accent, 255);
-                    } else {
-                        canvas.fill_round_rect(zr, 4.0, pal.control, 255);
-                        canvas.stroke_round_rect(zr, 4.0, pal.stroke_strong, 180, 1.0);
+                    for (zi, z) in t.zones.iter().enumerate() {
+                        let zr = local(z.draw, origin);
+                        let on = st.hover == Some((pi, zi));
+                        if on {
+                            canvas.fill_round_rect(zr, 4.0, pal.accent, 255);
+                        } else {
+                            canvas.fill_round_rect(zr, 4.0, pal.control, 220);
+                            canvas.stroke_round_rect(zr, 4.0, pal.stroke_strong, 180, 1.0);
+                        }
                     }
+                    let name = st.names.get(pi).map_or("", |n| n.as_str());
+                    let lr = local(t.label, origin);
+                    canvas.draw_text(
+                        name,
+                        lr,
+                        font_px,
+                        500,
+                        if hovered_group {
+                            pal.text
+                        } else {
+                            pal.text_secondary
+                        },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
                 }
-                let name = st.names.get(pi).map_or("", |n| n.as_str());
-                let lr = local(t.label, origin);
-                canvas.draw_text(
-                    name,
-                    lr,
-                    font,
-                    if hovered_group {
-                        pal.text
-                    } else {
-                        pal.text_secondary
-                    },
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
+                canvas.present();
             }
-            canvas.present();
         }
     }
     let _ = EndPaint(hwnd, &ps);
 }
 
 unsafe fn tick_anim(hwnd: HWND) {
-    let mut action: Option<(u8, i32, i32, bool, bool)> = None;
+    let mut action: Option<(i32, i32, bool, bool)> = None;
     if let Ok(mut g) = STATE.lock() {
         if let Some(st) = g.as_mut() {
             let elapsed = st.anim_start.elapsed().as_secs_f32() * 1000.0;
@@ -368,35 +368,30 @@ unsafe fn tick_anim(hwnd: HWND) {
                 Phase::Entering => {
                     let t = (elapsed / FADE_IN_MS).min(1.0);
                     let e = theme::ease_fluent_out(t);
-                    let alpha = (st.start_alpha as f32
-                        + (MAX_ALPHA as f32 - st.start_alpha as f32) * e)
-                        .round() as u8;
                     let y = p.y - ((SLIDE_PX as f32) * (1.0 - e)).round() as i32;
                     let done = t >= 1.0;
                     if done {
                         st.phase = Phase::Visible;
                     }
-                    action = Some((alpha, p.x, y, done, false));
+                    action = Some((p.x, y, done, false));
                 }
                 Phase::Exiting => {
                     let t = (elapsed / FADE_OUT_MS).min(1.0);
                     let e = theme::ease_fluent_in(t);
-                    let alpha = ((st.start_alpha as f32) * (1.0 - e)).round() as u8;
                     let y = p.y - ((SLIDE_PX as f32 * 0.75) * e).round() as i32;
                     let done = t >= 1.0;
-                    action = Some((alpha, p.x, y, done, done));
+                    action = Some((p.x, y, done, done));
                 }
                 Phase::Visible => {
                     let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
                 }
             }
         }
-        if let Some((_, _, _, _, true)) = action {
+        if let Some((_, _, _, true)) = action {
             *g = None;
         }
     }
-    if let Some((alpha, x, y, stop, hide_win)) = action {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    if let Some((x, y, stop, hide_win)) = action {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -449,7 +444,7 @@ pub unsafe fn init(scale: f32) -> bool {
         return false;
     }
     let Ok(hwnd) = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         class,
         w!("noren-wm snap layouts"),
         WS_POPUP,
@@ -468,8 +463,7 @@ pub unsafe fn init(scale: f32) -> bool {
 
     let pal = Palette::resolve(OverviewColors::default());
     theme::apply_window_chrome(hwnd, &pal, false);
-    let fh = -((13.0 * scale).round() as i32);
-    FONT.store(theme::create_font(fh, 500).0 as isize, Ordering::Relaxed);
+    FONT_PX.store((13.0 * scale).round().max(10.0) as isize, Ordering::Relaxed);
     true
 }
 
@@ -488,10 +482,10 @@ pub unsafe fn show(layout: MenuLayout, names: Vec<String>, colors: OverviewColor
     theme::apply_window_chrome(h, &pal, false);
 
     let anim = animations_enabled();
-    let (init_alpha, init_y, start_timer) = if anim {
-        (0u8, p.y - SLIDE_PX, true)
+    let (init_y, start_timer) = if anim {
+        (p.y - SLIDE_PX, true)
     } else {
-        (MAX_ALPHA, p.y, false)
+        (p.y, false)
     };
     if let Ok(mut g) = STATE.lock() {
         *g = Some(State {
@@ -501,10 +495,8 @@ pub unsafe fn show(layout: MenuLayout, names: Vec<String>, colors: OverviewColor
             colors,
             phase: if anim { Phase::Entering } else { Phase::Visible },
             anim_start: Instant::now(),
-            start_alpha: init_alpha,
         });
     }
-    let _ = SetLayeredWindowAttributes(h, COLORREF(0), init_alpha, LWA_ALPHA);
     let _ = SetWindowPos(
         h,
         Some(HWND_TOPMOST),
@@ -548,7 +540,6 @@ pub unsafe fn hide() {
                 if st.phase != Phase::Exiting {
                     st.phase = Phase::Exiting;
                     st.anim_start = Instant::now();
-                    st.start_alpha = MAX_ALPHA;
                     true
                 } else {
                     false

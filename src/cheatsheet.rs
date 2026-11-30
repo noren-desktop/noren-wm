@@ -11,10 +11,10 @@ use std::time::Instant;
 
 use layout::Rect;
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetTextExtentPoint32W, InvalidateRect, SelectObject, DT_END_ELLIPSIS,
-    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HFONT, HGDIOBJ, PAINTSTRUCT,
+    BeginPaint, EndPaint, InvalidateRect, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::bindings::{self, Chord};
 use crate::config::{Config, HeightMode, OverviewColors};
-use crate::theme::{self, Canvas, Palette};
+use crate::theme::{self, D2DCanvas, Palette};
 use crate::winutil::animations_enabled;
 
 const TITLE_TEXT: &str = "Keyboard shortcuts";
@@ -387,7 +387,6 @@ const ANIM_TIMER_ID: usize = 1;
 const ANIM_TICK_MS: u32 = 16;
 const FADE_IN_MS: f32 = 150.0;
 const FADE_OUT_MS: f32 = 100.0;
-const MAX_ALPHA: u8 = 248;
 const SLIDE_PX: i32 = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -406,10 +405,6 @@ struct CsState {
 
 static SHEET: Mutex<Option<CsState>> = Mutex::new(None);
 static CS_HWND: AtomicIsize = AtomicIsize::new(0);
-static FONT_NORMAL: AtomicIsize = AtomicIsize::new(0);
-static FONT_BOLD: AtomicIsize = AtomicIsize::new(0);
-static FONT_KEY: AtomicIsize = AtomicIsize::new(0);
-static FONT_TITLE: AtomicIsize = AtomicIsize::new(0);
 static PREV_FG: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 
@@ -461,7 +456,7 @@ unsafe fn close(restore_focus: bool) {
 }
 
 unsafe fn tick_anim(hwnd: HWND) {
-    let mut step: Option<(u8, i32, i32, bool, bool)> = None;
+    let mut step: Option<(i32, i32, bool, bool)> = None;
     if let Ok(mut g) = SHEET.lock() {
         if let Some(st) = g.as_mut() {
             let elapsed = st.anim_start.elapsed().as_secs_f32() * 1000.0;
@@ -470,21 +465,19 @@ unsafe fn tick_anim(hwnd: HWND) {
                 Phase::Entering => {
                     let t = (elapsed / FADE_IN_MS).min(1.0);
                     let e = theme::ease_fluent_out(t);
-                    let alpha = (MAX_ALPHA as f32 * e).round() as u8;
                     let y = p.y + ((SLIDE_PX as f32) * (1.0 - e)).round() as i32;
                     let done = t >= 1.0;
                     if done {
                         st.phase = Phase::Visible;
                     }
-                    step = Some((alpha, p.x, y, done, false));
+                    step = Some((p.x, y, done, false));
                 }
                 Phase::Exiting => {
                     let t = (elapsed / FADE_OUT_MS).min(1.0);
                     let e = theme::ease_fluent_in(t);
-                    let alpha = (MAX_ALPHA as f32 * (1.0 - e)).round() as u8;
                     let y = p.y + ((SLIDE_PX as f32 * 0.6) * e).round() as i32;
                     let done = t >= 1.0;
-                    step = Some((alpha, p.x, y, done, done));
+                    step = Some((p.x, y, done, done));
                 }
                 Phase::Visible => {
                     let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
@@ -492,8 +485,7 @@ unsafe fn tick_anim(hwnd: HWND) {
             }
         }
     }
-    if let Some((alpha, x, y, stop, hide_win)) = step {
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    if let Some((x, y, stop, hide_win)) = step {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -514,105 +506,102 @@ unsafe fn tick_anim(hwnd: HWND) {
 
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
+    let _ = BeginPaint(hwnd, &mut ps);
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
 
     if let Ok(guard) = SHEET.lock() {
         if let Some(st) = guard.as_ref() {
             let pal = Palette::resolve(st.colors);
-            let mut canvas = Canvas::new(hdc, client);
-            canvas.fill_rect(client, pal.surface, 255);
+            if let Some(mut canvas) = D2DCanvas::begin(hwnd, client) {
+                canvas.clear_backdrop(pal.surface, st.colors);
 
-            let font = |a: &AtomicIsize| HFONT(a.load(Ordering::Relaxed) as *mut _);
-            let f_title = font(&FONT_TITLE);
-            let f_bold = font(&FONT_BOLD);
-            let f_key = font(&FONT_KEY);
-            let f_normal = font(&FONT_NORMAL);
-
-            for cell in &st.sheet.cells {
-                match cell.kind {
-                    CellKind::Rule => {
-                        let line = RECT {
-                            left: cell.rect.left,
-                            top: cell.rect.top,
-                            right: cell.rect.right,
-                            bottom: cell.rect.top + 1,
-                        };
-                        canvas.fill_rect(line, pal.divider, 255);
-                    }
-                    CellKind::Keys => {
-                        // Rounded keycap badge like the one in Windows 11 Settings / PowerToys.
-                        let wide: Vec<u16> = cell.text.encode_utf16().collect();
-                        SelectObject(canvas.hdc(), HGDIOBJ(f_key.0));
-                        let mut sz = SIZE::default();
-                        let _ = GetTextExtentPoint32W(canvas.hdc(), &wide, &mut sz);
-                        let max_w = (cell.rect.right - cell.rect.left).max(1);
-                        let pill_w = (sz.cx + 16).min(max_w);
-                        let ch = cell.rect.bottom - cell.rect.top;
-                        let pill_h = (ch - 6).clamp(18, 26);
-                        let top = cell.rect.top + (ch - pill_h) / 2;
-                        let pill = RECT {
-                            left: cell.rect.left,
-                            top,
-                            right: cell.rect.left + pill_w,
-                            bottom: top + pill_h,
-                        };
-                        canvas.fill_round_rect(pill, 5.0, pal.control, 255);
-                        canvas.stroke_round_rect(pill, 5.0, pal.stroke_strong, 210, 1.0);
-                        let text_r = RECT {
-                            left: pill.left + 8,
-                            top: pill.top,
-                            right: (pill.right - 8).max(pill.left + 9),
-                            bottom: pill.bottom,
-                        };
-                        canvas.draw_text(
-                            &cell.text,
-                            text_r,
-                            f_key,
-                            pal.text,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                        );
-                    }
-                    CellKind::Title => {
-                        canvas.draw_text(
-                            &cell.text,
-                            cell.rect,
-                            f_title,
-                            pal.text,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    CellKind::Header => {
-                        canvas.draw_text(
-                            &cell.text,
-                            cell.rect,
-                            f_bold,
-                            pal.accent,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    CellKind::Desc => {
-                        canvas.draw_text(
-                            &cell.text,
-                            cell.rect,
-                            f_normal,
-                            pal.text_secondary,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                        );
-                    }
-                    CellKind::Footer => {
-                        canvas.draw_text(
-                            &cell.text,
-                            cell.rect,
-                            f_normal,
-                            pal.text_muted,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
+                for cell in &st.sheet.cells {
+                    match cell.kind {
+                        CellKind::Rule => {
+                            let line = RECT {
+                                left: cell.rect.left,
+                                top: cell.rect.top,
+                                right: cell.rect.right,
+                                bottom: cell.rect.top + 1,
+                            };
+                            canvas.fill_rect(line, pal.divider, 200);
+                        }
+                        CellKind::Keys => {
+                            // Rounded keycap badge like the one in Windows 11 Settings / PowerToys.
+                            let tw = canvas.measure_text_width(&cell.text, 14.0, 600);
+                            let max_w = (cell.rect.right - cell.rect.left).max(1);
+                            let pill_w = (tw + 16).min(max_w);
+                            let ch = cell.rect.bottom - cell.rect.top;
+                            let pill_h = (ch - 6).clamp(18, 26);
+                            let top = cell.rect.top + (ch - pill_h) / 2;
+                            let pill = RECT {
+                                left: cell.rect.left,
+                                top,
+                                right: cell.rect.left + pill_w,
+                                bottom: top + pill_h,
+                            };
+                            canvas.fill_round_rect(pill, 5.0, pal.control, 210);
+                            canvas.stroke_round_rect(pill, 5.0, pal.stroke_strong, 210, 1.0);
+                            let text_r = RECT {
+                                left: pill.left + 8,
+                                top: pill.top,
+                                right: (pill.right - 8).max(pill.left + 9),
+                                bottom: pill.bottom,
+                            };
+                            canvas.draw_text(
+                                &cell.text,
+                                text_r,
+                                14.0,
+                                600,
+                                pal.text,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            );
+                        }
+                        CellKind::Title => {
+                            canvas.draw_text(
+                                &cell.text,
+                                cell.rect,
+                                24.0,
+                                600,
+                                pal.text,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                        CellKind::Header => {
+                            canvas.draw_text(
+                                &cell.text,
+                                cell.rect,
+                                16.5,
+                                600,
+                                pal.accent,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                        CellKind::Desc => {
+                            canvas.draw_text(
+                                &cell.text,
+                                cell.rect,
+                                15.5,
+                                400,
+                                pal.text_secondary,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            );
+                        }
+                        CellKind::Footer => {
+                            canvas.draw_text(
+                                &cell.text,
+                                cell.rect,
+                                14.5,
+                                400,
+                                pal.text_muted,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
                     }
                 }
+                canvas.present();
             }
-            canvas.present();
         }
     }
     let _ = EndPaint(hwnd, &ps);
@@ -674,7 +663,7 @@ pub unsafe fn init() -> bool {
         return false;
     }
     let Ok(hwnd) = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         class,
         w!("noren-wm cheatsheet"),
         WS_POPUP,
@@ -693,10 +682,6 @@ pub unsafe fn init() -> bool {
 
     let pal = Palette::resolve(OverviewColors::default());
     theme::apply_window_chrome(hwnd, &pal, false);
-    FONT_NORMAL.store(theme::create_font(-17, 400).0 as isize, Ordering::Relaxed);
-    FONT_BOLD.store(theme::create_font(-18, 600).0 as isize, Ordering::Relaxed);
-    FONT_KEY.store(theme::create_font(-15, 600).0 as isize, Ordering::Relaxed);
-    FONT_TITLE.store(theme::create_font(-26, 600).0 as isize, Ordering::Relaxed);
     true
 }
 
@@ -717,11 +702,7 @@ pub unsafe fn toggle(work: Rect, cfg: &Config) {
     PREV_FG.store(GetForegroundWindow().0 as isize, Ordering::Relaxed);
 
     let anim = animations_enabled();
-    let (init_alpha, init_y) = if anim {
-        (0u8, p.y + SLIDE_PX)
-    } else {
-        (MAX_ALPHA, p.y)
-    };
+    let init_y = if anim { p.y + SLIDE_PX } else { p.y };
     if let Ok(mut g) = SHEET.lock() {
         *g = Some(CsState {
             sheet,
@@ -731,7 +712,6 @@ pub unsafe fn toggle(work: Rect, cfg: &Config) {
         });
     }
     VISIBLE.store(true, Ordering::Relaxed);
-    let _ = SetLayeredWindowAttributes(h, COLORREF(0), init_alpha, LWA_ALPHA);
     let _ = SetWindowPos(h, Some(HWND_TOPMOST), p.x, init_y, p.w, p.h, SWP_SHOWWINDOW);
     let _ = SetForegroundWindow(h);
     let _ = InvalidateRect(Some(h), None, false);
